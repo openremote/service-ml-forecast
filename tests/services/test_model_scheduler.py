@@ -1,13 +1,16 @@
 import datetime
 from http import HTTPStatus
+from pathlib import Path
 from uuid import uuid4
 
+import cmdstanpy
 import pytest
 import respx
 from openremote_client import AssetDatapoint
 
 from service_ml_forecast.common.exceptions import ResourceNotFoundError
 from service_ml_forecast.common.time_util import TimeUtil
+from service_ml_forecast.config import DIRS
 from service_ml_forecast.ml.model_provider_factory import ModelProviderFactory
 from service_ml_forecast.models.model_config import ProphetModelConfig
 from service_ml_forecast.services.model_config_service import ModelConfigService
@@ -16,6 +19,7 @@ from service_ml_forecast.services.model_scheduler import (
     FORECAST_JOB_ID_PREFIX,
     TRAINING_JOB_ID_PREFIX,
     ModelScheduler,
+    _init_job_process,
     _model_forecast_job,
     _model_training_job,
 )
@@ -334,3 +338,37 @@ def trained_regressor_model(
         _model_training_job(prophet_multi_variable_config, mock_openremote_service)
 
     return prophet_multi_variable_config
+
+
+def test_job_process_removes_leftovers_of_earlier_processes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Data of a killed job process is removed by the next one, its own directory is kept."""
+    own_dir = tmp_path / "own"
+    leftover_dir = tmp_path / "leftover"
+    for directory in (own_dir, leftover_dir):
+        directory.mkdir()
+        (directory / "data.json").write_text("{}")
+    (tmp_path / "leftover.json").write_text("{}")
+    monkeypatch.setattr(DIRS, "ML_JOBS_TMP_DIR", tmp_path)
+    monkeypatch.setattr(cmdstanpy, "_TMPDIR", str(own_dir))
+
+    _init_job_process()
+
+    assert list(tmp_path.iterdir()) == [own_dir]
+
+
+def test_scheduler_start_removes_interrupted_writes(
+    mock_openremote_service: OpenRemoteService, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Temporary files of interrupted atomic writes are removed at startup, models and configs are kept."""
+    monkeypatch.setattr(DIRS, "ML_MODELS_DATA_DIR", tmp_path)
+    monkeypatch.setattr(DIRS, "ML_JOBS_TMP_DIR", tmp_path / "jobs")
+    monkeypatch.setenv("TMPDIR", str(tmp_path))  # restore the value changed by start()
+    (tmp_path / "tmpabc123").write_text("partial")
+    (tmp_path / "model-1.json").write_text("{}")
+
+    model_scheduler = ModelScheduler(mock_openremote_service)
+    model_scheduler.start()
+    model_scheduler.stop()
+
+    assert not (tmp_path / "tmpabc123").exists()
+    assert (tmp_path / "model-1.json").exists()

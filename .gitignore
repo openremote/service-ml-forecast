@@ -208,3 +208,6 @@ deployment/data/**
 
 # setuptools_scm generated version file
 src/service_ml_forecast/_version.py
+
+# temporary data of the job processes
+deployment/tmp/

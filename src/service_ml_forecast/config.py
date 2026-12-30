@@ -32,6 +32,7 @@ class DirectoryConstants:
     ML_BASE_DIR: Path = PROJECT_ROOT  # base directory for the service
     ML_MODELS_DATA_DIR: Path = ML_BASE_DIR / "deployment/data/models"  # directory for the models
     ML_CONFIGS_DATA_DIR: Path = ML_BASE_DIR / "deployment/data/configs"  # directory for the configs
+    ML_JOBS_TMP_DIR: Path = ML_BASE_DIR / "deployment/tmp"  # temporary directory of the job processes
     ML_WEBSERVER_UI_DIST_DIR: Path = ML_BASE_DIR / "deployment/web/dist"  # directory for the web dist
 
 

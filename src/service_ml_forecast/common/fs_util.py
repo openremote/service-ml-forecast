@@ -103,6 +103,17 @@ class FsUtil:
         path.unlink()
 
     @staticmethod
+    def delete_temp_files(path: Path) -> None:
+        """Delete temporary files left behind by interrupted atomic writes.
+
+        Args:
+            path: Path to directory
+        """
+        for temp_file in path.glob("tmp*"):
+            if temp_file.is_file():
+                temp_file.unlink(missing_ok=True)
+
+    @staticmethod
     def _atomic_write(path: Path, content: str) -> None:
         """Write a file atomically."""
 
