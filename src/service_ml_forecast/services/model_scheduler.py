@@ -17,14 +17,20 @@
 
 import datetime
 import logging
+import os
+import shutil
+import tempfile
 import time
 
+import cmdstanpy
 from apscheduler.executors.pool import ProcessPoolExecutor, ThreadPoolExecutor
 from apscheduler.jobstores.memory import MemoryJobStore
 from apscheduler.schedulers.background import BackgroundScheduler
 
+from service_ml_forecast.common.fs_util import FsUtil
 from service_ml_forecast.common.singleton import Singleton
 from service_ml_forecast.common.time_util import TimeUtil
+from service_ml_forecast.config import DIRS
 from service_ml_forecast.ml.model_provider_factory import ModelProviderFactory
 from service_ml_forecast.models.model_config import ModelConfig
 from service_ml_forecast.services.model_config_service import ModelConfigService
@@ -47,7 +53,12 @@ class ModelScheduler(Singleton):
         self.openremote_service = openremote_service
 
         executors = {
-            "process_pool": ProcessPoolExecutor(max_workers=1),  # For CPU-intensive training tasks
+            # For CPU-intensive training tasks. Each job gets a new process, so that CmdStanPy
+            # removes its temporary files when the process exits
+            "process_pool": ProcessPoolExecutor(
+                max_workers=1,
+                pool_kwargs={"max_tasks_per_child": 1, "initializer": _init_job_process},
+            ),
             "thread_pool": ThreadPoolExecutor(max_workers=1),  # For I/O-bound refresh tasks
         }
         jobstores = {"default": MemoryJobStore()}
@@ -70,6 +81,15 @@ class ModelScheduler(Singleton):
         if self.scheduler.running:
             logger.warning("Scheduler for ML Model Training already running")
             return
+
+        # Remove files left behind by writes that were interrupted before the rename
+        FsUtil.delete_temp_files(DIRS.ML_MODELS_DATA_DIR)
+        FsUtil.delete_temp_files(DIRS.ML_CONFIGS_DATA_DIR)
+
+        # Give the job processes their own temporary directory, which can be safely cleared
+        DIRS.ML_JOBS_TMP_DIR.mkdir(parents=True, exist_ok=True)
+        tempfile.gettempdir()  # cache the temporary directory of this process before changing TMPDIR
+        os.environ["TMPDIR"] = str(DIRS.ML_JOBS_TMP_DIR)
 
         self.scheduler.start()
         self._poll_configs()
@@ -167,6 +187,20 @@ class ModelScheduler(Singleton):
         # Reschedule if the config has changed
         job_config: ModelConfig = existing_job.args[0]
         return job_config != config
+
+
+def _init_job_process() -> None:
+    """Runs in each new job process. Removes the temporary data of earlier job processes,
+    which stays behind when a process is killed, e.g. by the OOM killer.
+    """
+    for entry in DIRS.ML_JOBS_TMP_DIR.glob("*"):
+        if str(entry) == cmdstanpy._TMPDIR:  # created when this process imported CmdStanPy
+            continue
+
+        if entry.is_dir():
+            shutil.rmtree(entry, ignore_errors=True)
+        else:
+            entry.unlink(missing_ok=True)
 
 
 def _model_training_job(config: ModelConfig, data_service: OpenRemoteService) -> None:
