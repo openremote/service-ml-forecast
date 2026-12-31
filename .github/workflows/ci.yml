@@ -58,6 +58,14 @@ jobs:
         run: npm run lint
         working-directory: ./frontend
 
+      - name: Type check frontend
+        run: npm run typecheck
+        working-directory: ./frontend
+
+      - name: Test frontend
+        run: npm test
+        working-directory: ./frontend
+
       - name: Build frontend
         run: npm run build:prod
         working-directory: ./frontend

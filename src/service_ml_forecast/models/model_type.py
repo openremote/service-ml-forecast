@@ -1,4 +1,4 @@
-# Copyright 2025, OpenRemote Inc.
+# Copyright 2026, OpenRemote Inc.
 #
 # This program is free software: you can redistribute it and/or modify
 # it under the terms of the GNU Affero General Public License as
@@ -20,3 +20,6 @@ from enum import Enum
 
 class ModelTypeEnum(str, Enum):
     PROPHET = "prophet"
+    XGBOOST = "xgboost"
+    LIGHTGBM = "lightgbm"
+    WEA = "wea"

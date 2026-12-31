@@ -1,4 +1,4 @@
-// Copyright 2025, OpenRemote Inc.
+// Copyright 2026, OpenRemote Inc.
 //
 // This program is free software: you can redistribute it and/or modify
 // it under the terms of the GNU Affero General Public License as
@@ -183,7 +183,8 @@ export class ConfigsTable extends OrMwcTable {
             content: [
                 this.getStateRowTemplate(config) as any,
                 config.name,
-                config.type.charAt(0).toUpperCase() + config.type.slice(1), // Capitalize first letter
+                { prophet: 'Prophet', xgboost: 'XGBoost', lightgbm: 'LightGBM', wea: 'Weighted Exponential Average' }[config.type] ??
+                    config.type,
                 this.getAssetNameTemplate(config.target.asset_id),
                 Util.camelCaseToSentenceCase(config.target.attribute_name),
                 this.getActionsRowTemplate(config)

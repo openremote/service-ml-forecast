@@ -1,4 +1,4 @@
-# Copyright 2025, OpenRemote Inc.
+# Copyright 2026, OpenRemote Inc.
 #
 # This program is free software: you can redistribute it and/or modify
 # it under the terms of the GNU Affero General Public License as
@@ -29,7 +29,11 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
 from openremote_client import ClientRoles
 
-from service_ml_forecast.dependencies import OAUTH2_SCHEME, OPENREMOTE_KC_RESOURCE, get_config_service
+from service_ml_forecast.dependencies import (
+    OAUTH2_SCHEME,
+    OPENREMOTE_KC_RESOURCE,
+    get_config_service,
+)
 from service_ml_forecast.middlewares.keycloak.decorators import realm_accessible, roles_allowed
 from service_ml_forecast.middlewares.keycloak.middleware import KeycloakMiddleware
 from service_ml_forecast.middlewares.keycloak.models import UserContext

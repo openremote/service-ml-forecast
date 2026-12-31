@@ -1,4 +1,4 @@
-// Copyright 2025, OpenRemote Inc.
+// Copyright 2026, OpenRemote Inc.
 //
 // This program is free software: you can redistribute it and/or modify
 // it under the terms of the GNU Affero General Public License as
@@ -44,13 +44,13 @@ const routes = [
                 path: `/:realm/configs`,
                 component: 'page-config-list',
                 title: 'Configs',
-                breadcrumb: { label: 'Configs', hideInEmbedded: false } as BreadcrumbMeta
+                breadcrumb: { label: 'Configurations', hideInEmbedded: false } as BreadcrumbMeta
             },
             {
                 path: `/:realm/configs/new`,
                 component: 'page-config-editor',
                 title: 'New Config',
-                breadcrumb: { label: 'New Config', hideInEmbedded: false } as BreadcrumbMeta
+                breadcrumb: { label: 'New', hideInEmbedded: false } as BreadcrumbMeta
             },
             {
                 path: `/:realm/configs/:id`,

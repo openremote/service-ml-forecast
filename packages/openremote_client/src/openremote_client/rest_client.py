@@ -1,4 +1,4 @@
-# Copyright 2025, OpenRemote Inc.
+# Copyright 2026, OpenRemote Inc.
 #
 # This program is free software: you can redistribute it and/or modify
 # it under the terms of the GNU Affero General Public License as
@@ -77,6 +77,7 @@ class OpenRemoteClient:
         service_user_secret: str,
         timeout: float = 60.0,
         verify_SSL: bool = True,
+        raise_on_transient_error: bool = False,
     ):
         self.openremote_url: str = openremote_url
         self.keycloak_url: str = keycloak_url
@@ -87,6 +88,7 @@ class OpenRemoteClient:
         self.token_expiration_timestamp: float | None = None
         self.timeout: float = timeout
         self.verify_SSL: bool = verify_SSL
+        self.raise_on_transient_error = False
 
         # Initialize nested clients
         self.assets = self._Assets(self)
@@ -95,6 +97,20 @@ class OpenRemoteClient:
         self.services = self._Services(self)
 
         self._authenticate()
+        self.raise_on_transient_error = raise_on_transient_error
+
+    def _raise_transient_error(self, error: httpx.HTTPError) -> None:
+        if self.raise_on_transient_error and (
+            isinstance(error, httpx.TransportError)
+            or (
+                isinstance(error, httpx.HTTPStatusError)
+                and (
+                    error.response.status_code == HTTPStatus.TOO_MANY_REQUESTS
+                    or error.response.status_code >= HTTPStatus.INTERNAL_SERVER_ERROR
+                )
+            )
+        ):
+            raise error
 
     def _authenticate(self) -> bool:
         token = self._get_token()
@@ -119,7 +135,8 @@ class OpenRemoteClient:
                 response.raise_for_status()
                 token_data = OAuthTokenResponse(**response.json())
                 return token_data
-            except (httpx.HTTPStatusError, httpx.ConnectError) as e:
+            except (httpx.HTTPStatusError, httpx.RequestError) as e:
+                self._raise_transient_error(e)
                 self.logger.warning(f"Error getting authentication token: {e}")
                 return None
 
@@ -161,7 +178,8 @@ class OpenRemoteClient:
                     response = client.send(request)
                     response.raise_for_status()
                     return response.status_code == HTTPStatus.OK
-                except (httpx.HTTPStatusError, httpx.ConnectError) as e:
+                except (httpx.HTTPStatusError, httpx.RequestError) as e:
+                    self._client._raise_transient_error(e)
                     self._client.logger.error(f"OpenRemote API is not healthy: {e}")
                     return False
 
@@ -197,7 +215,8 @@ class OpenRemoteClient:
                     response = client.send(request)
                     response.raise_for_status()
                     return AssetDatapointPeriod(**response.json())
-                except (httpx.HTTPStatusError, httpx.ConnectError) as e:
+                except (httpx.HTTPStatusError, httpx.RequestError) as e:
+                    self._client._raise_transient_error(e)
                     self._client.logger.error(f"Error retrieving asset datapoint period: {e}")
                     return None
 
@@ -242,7 +261,8 @@ class OpenRemoteClient:
                     response.raise_for_status()
                     datapoints = response.json()
                     return [AssetDatapoint(**datapoint) for datapoint in datapoints]
-                except (httpx.HTTPStatusError, httpx.ConnectError) as e:
+                except (httpx.HTTPStatusError, httpx.RequestError) as e:
+                    self._client._raise_transient_error(e)
                     self._client.logger.error(f"Error retrieving historical datapoints: {e}")
                     return None
 
@@ -278,7 +298,8 @@ class OpenRemoteClient:
                     response = client.send(request)
                     response.raise_for_status()
                     return response.status_code == HTTPStatus.NO_CONTENT
-                except (httpx.HTTPStatusError, httpx.ConnectError) as e:
+                except (httpx.HTTPStatusError, httpx.RequestError) as e:
+                    self._client._raise_transient_error(e)
                     self._client.logger.error(f"Error writing predicted datapoints: {e}")
                     return False
 
@@ -320,7 +341,8 @@ class OpenRemoteClient:
                     response.raise_for_status()
                     datapoints = response.json()
                     return [AssetDatapoint(**datapoint) for datapoint in datapoints]
-                except (httpx.HTTPStatusError, httpx.ConnectError) as e:
+                except (httpx.HTTPStatusError, httpx.RequestError) as e:
+                    self._client._raise_transient_error(e)
                     self._client.logger.error(f"Error retrieving predicted datapoints: {e}")
                     return None
 
@@ -344,7 +366,8 @@ class OpenRemoteClient:
                     response.raise_for_status()
                     assets = response.json()
                     return [BasicAsset(**asset) for asset in assets]
-                except (httpx.HTTPStatusError, httpx.ConnectError) as e:
+                except (httpx.HTTPStatusError, httpx.RequestError) as e:
+                    self._client._raise_transient_error(e)
                     self._client.logger.error(f"Error retrieving assets: {e}")
                     return None
 
@@ -399,7 +422,8 @@ class OpenRemoteClient:
 
                     return [Realm(**realm) for realm in response.json()]
 
-                except (httpx.HTTPStatusError, httpx.ConnectError) as e:
+                except (httpx.HTTPStatusError, httpx.RequestError) as e:
+                    self._client._raise_transient_error(e)
                     self._client.logger.error(f"Error retrieving realms: {e}")
                     return None
 
@@ -421,12 +445,13 @@ class OpenRemoteClient:
                     response = client.send(request)
                     response.raise_for_status()
                     return ServiceInfo(**response.json())
-                except (httpx.HTTPStatusError, httpx.ConnectError) as e:
+                except (httpx.HTTPStatusError, httpx.RequestError) as e:
+                    self._client._raise_transient_error(e)
                     self._client.logger.error(f"Error registering service: {e}")
                     return None
 
-        def heartbeat(self, service_id: str, instance_id: int) -> bool:
-            """Sends a heartbeat to the OpenRemote API."""
+        def heartbeat(self, service_id: str, instance_id: int) -> bool | None:
+            """Return True on success, None for a missing instance, or False on other failures."""
             url = f"{self._client.openremote_url}/api/{self._client.realm}/service/{service_id}/{instance_id}"
             request = self._client._build_request("PUT", url)
             with httpx.Client(timeout=self._client.timeout, verify=self._client.verify_SSL) as client:
@@ -434,7 +459,12 @@ class OpenRemoteClient:
                     response = client.send(request)
                     response.raise_for_status()
                     return response.status_code == HTTPStatus.NO_CONTENT
-                except (httpx.HTTPStatusError, httpx.ConnectError) as e:
+                except httpx.HTTPStatusError as e:
+                    if e.response.status_code == HTTPStatus.NOT_FOUND:
+                        return None
+                    self._client.logger.error(f"Error sending heartbeat: {e}")
+                    return False
+                except httpx.RequestError as e:
                     self._client.logger.error(f"Error sending heartbeat: {e}")
                     return False
 
@@ -447,6 +477,7 @@ class OpenRemoteClient:
                     response = client.send(request)
                     response.raise_for_status()
                     return response.status_code == HTTPStatus.NO_CONTENT
-                except (httpx.HTTPStatusError, httpx.ConnectError) as e:
+                except (httpx.HTTPStatusError, httpx.RequestError) as e:
+                    self._client._raise_transient_error(e)
                     self._client.logger.error(f"Error deregistering service: {e}")
                     return False

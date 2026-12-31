@@ -1,4 +1,4 @@
-// Copyright 2025, OpenRemote Inc.
+// Copyright 2026, OpenRemote Inc.
 //
 // This program is free software: you can redistribute it and/or modify
 // it under the terms of the GNU Affero General Public License as
@@ -21,9 +21,12 @@ import { Router, RouterLocation } from '@vaadin/router';
 import { getRootPath } from '../common/util';
 import { IS_EMBEDDED } from '../common/constants';
 
+/**
+ * Represents a part of the breadcrumb navigation
+ */
 interface BreadcrumbPart {
     path: string;
-    label: string;
+    name: string;
     icon?: string;
 }
 
@@ -41,7 +44,33 @@ export class BreadcrumbNav extends LitElement {
             align-items: center;
             gap: 8px;
             margin-bottom: 16px;
-            width: fit-content;
+            width: 100%;
+            justify-content: space-between;
+        }
+
+        .breadcrumb-container {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            min-width: 0;
+            overflow: hidden;
+        }
+
+        .realm-badge {
+            background-color: var(--or-app-color4);
+            color: white;
+            padding: 4px 12px;
+            border-radius: 16px;
+            font-size: 12px;
+            font-weight: 500;
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+            margin-left: auto;
+            min-width: 60px;
+            text-align: center;
+            display: flex;
+            align-items: center;
+            justify-content: center;
         }
 
         a {
@@ -52,7 +81,7 @@ export class BreadcrumbNav extends LitElement {
             gap: 4px;
             --or-icon-width: 16px;
             --or-icon-height: 16px;
-            max-width: 200px;
+            max-width: 300px;
         }
 
         a:hover {
@@ -60,17 +89,13 @@ export class BreadcrumbNav extends LitElement {
         }
 
         span[aria-current='page'] {
+            min-width: 0;
             color: rgba(0, 0, 0, 0.87);
             font-weight: 500;
-            max-width: 200px;
+            max-width: 300px;
             overflow: hidden;
             text-overflow: ellipsis;
             white-space: nowrap;
-            display: inline-flex;
-            align-items: center;
-            gap: 4px;
-            --or-icon-width: 16px;
-            --or-icon-height: 16px;
         }
 
         span[aria-hidden='true'] {
@@ -88,20 +113,26 @@ export class BreadcrumbNav extends LitElement {
     @state()
     protected parts: BreadcrumbPart[] = [];
 
+    protected currentLocation?: RouterLocation;
+
     protected readonly rootPath = getRootPath();
-    protected readonly MAX_TEXT_LENGTH = 20;
+
+    protected readonly MAX_TEXT_LENGTH = 40;
 
     willUpdate(changedProperties: Map<string, any>) {
         if (changedProperties.has('realm') && this.realm) {
-            // Trigger location change event
+            if (this.currentLocation?.params.realm === this.realm) {
+                this.updateBreadcrumbs(this.currentLocation);
+                return;
+            }
+            const configPath = `${this.rootPath}/${this.realm}/configs`;
             const location: Partial<RouterLocation> = {
-                pathname: `${this.rootPath}/${this.realm}/configs`,
+                pathname: window.location.pathname.startsWith(configPath) ? window.location.pathname : configPath,
                 params: {
                     realm: this.realm
                 }
             };
 
-            // Update the breadcrumbs and title
             this.updateBreadcrumbs(location as RouterLocation);
         }
     }
@@ -110,9 +141,8 @@ export class BreadcrumbNav extends LitElement {
      * Handles location changes in the router
      */
     protected readonly handleLocationChange = (event: CustomEvent<{ location: RouterLocation }>) => {
-        const location = event.detail.location;
-        // Update the breadcrumbs and title
-        this.updateBreadcrumbs(location);
+        this.currentLocation = event.detail.location;
+        this.updateBreadcrumbs(this.currentLocation);
     };
 
     connectedCallback(): void {
@@ -126,68 +156,53 @@ export class BreadcrumbNav extends LitElement {
     }
 
     /**
-     * Builds breadcrumb trail from URL segments
+     * Updates the breadcrumb parts based on the current location
      */
     protected updateBreadcrumbs(location: RouterLocation): void {
         const parts: BreadcrumbPart[] = [];
-        const segments = location.pathname.split('/').filter(Boolean);
+        const { pathname, params } = location;
+        const realm = typeof params.realm === 'string' ? params.realm : this.realm;
 
-        // Remove base path segments if present
-        const rootSegments = this.rootPath.split('/').filter(Boolean);
-        const pathSegments = segments.slice(rootSegments.length);
-
-        // Add base breadcrumbs (non-embedded only)
-        if (!IS_EMBEDDED) {
-            const realmPath = `${this.rootPath}/${this.realm}`;
-            parts.push(
-                { path: `${realmPath}/configs`, label: 'ML Forecast Service', icon: 'puzzle' },
-                { path: `${realmPath}/configs`, label: this.capitalizeRealm() }
-            );
-        }
-
-        // Build breadcrumbs from path segments
-        let accumulatedPath = this.rootPath;
-        for (const segment of pathSegments) {
-            accumulatedPath += `/${segment}`;
-
-            if (segment === this.realm) continue; // Skip realm in path (already in base)
-
-            const label = this.getLabelForSegment(segment, location.params);
-            if (label) {
-                parts.push({ path: accumulatedPath, label });
-            }
-        }
-
-        this.parts = parts;
-    }
-
-    /**
-     * Gets human-readable label for a path segment
-     */
-    protected getLabelForSegment(segment: string, params: RouterLocation['params']): string | null {
-        const segmentMap: Record<string, string> = {
-            configs: 'Configs',
-            new: 'New Config'
+        const homePart = {
+            path: `${this.rootPath}/${realm}/configs`,
+            name: 'Forecasting Service',
+            icon: 'puzzle'
         };
 
-        // Check if segment is a known label
-        if (segmentMap[segment]) {
-            return segmentMap[segment];
+        // If we are not embedded, add the home part
+        if (!IS_EMBEDDED) {
+            parts.push(homePart);
         }
 
-        // Check if segment matches a route parameter
-        if (params.id && segment === params.id) {
-            return segment;
+        const configsPart = {
+            path: `${this.rootPath}/${realm}/configs`,
+            name: 'Configurations'
+        };
+
+        // Add Configs part
+        if (pathname.includes('/configs')) {
+            parts.push(configsPart);
+
+            // Handle config editor page
+            const configPath = `${this.rootPath}/${realm}/configs/`;
+            const configId = params.id || (pathname.startsWith(configPath) ? pathname.slice(configPath.length).split('/')[0] : '');
+            const isExistingConfig = configId && configId !== 'new';
+            if (isExistingConfig) {
+                parts.push({
+                    path: `${this.rootPath}/${realm}/configs/${configId}`,
+                    name: `${configId}`
+                });
+            }
+
+            const isNewConfig = configId === 'new';
+            if (isNewConfig) {
+                parts.push({
+                    path: `${this.rootPath}/${realm}/configs/new`,
+                    name: 'New'
+                });
+            }
         }
-
-        return null;
-    }
-
-    /**
-     * Capitalizes the realm name
-     */
-    protected capitalizeRealm(): string {
-        return this.realm.charAt(0).toUpperCase() + this.realm.slice(1);
+        this.parts = parts;
     }
 
     /**
@@ -200,18 +215,19 @@ export class BreadcrumbNav extends LitElement {
     /**
      * Renders a single breadcrumb item
      */
-    protected renderBreadcrumbItem(part: BreadcrumbPart, readonly: boolean, showSeparator: boolean) {
-        const truncatedLabel = this.truncateText(part.label);
-        const iconTemplate = part.icon ? html`<or-icon icon="${part.icon}"></or-icon>` : html``;
+    protected renderBreadcrumbItem(part: BreadcrumbPart, readonly: boolean, isFirst: boolean) {
+        const truncatedName = this.truncateText(part.name);
+
+        const icon = part.icon ? html`<or-icon icon=${part.icon}></or-icon>` : html``;
 
         return html`
-            ${showSeparator ? html`<span aria-hidden="true">&gt;</span>` : html``}
+            ${!isFirst ? html`<span aria-hidden="true">&gt;</span>` : html``}
             ${readonly
-                ? html`<span aria-current="page"> ${iconTemplate} ${truncatedLabel} </span>`
+                ? html`<span aria-current="page">${truncatedName}</span>`
                 : html`
                       <a href="${part.path}" @click=${(e: MouseEvent) => this.handleNavigation(e, part.path)}>
-                          ${iconTemplate}
-                          <span class="truncate">${truncatedLabel}</span>
+                          ${icon}
+                          <span class="truncate">${truncatedName}</span>
                       </a>
                   `}
         `;
@@ -226,14 +242,20 @@ export class BreadcrumbNav extends LitElement {
     }
 
     render() {
-        // No need to render a singular breadcrumb item
-        if (this.parts.length <= 1) {
+        // Hide breadcrumbs if there's only one part
+        const shouldShowBreadcrumbs = this.parts.length > 1;
+        if (!shouldShowBreadcrumbs) {
             return html``;
         }
 
+        const realmBadge = IS_EMBEDDED ? html`` : html`<div class="realm-badge">${this.realm}</div>`;
+
         return html`
             <nav aria-label="breadcrumb">
-                ${this.parts.map((part, index) => this.renderBreadcrumbItem(part, index === this.parts.length - 1, index > 0))}
+                <div class="breadcrumb-container">
+                    ${this.parts.map((part, index) => this.renderBreadcrumbItem(part, index === this.parts.length - 1, index === 0))}
+                </div>
+                ${realmBadge}
             </nav>
         `;
     }
