@@ -99,12 +99,12 @@ def test_train_and_predict_with_regressor(
     assert tariff_provider.load_model(xgboost_multi_variable_config.id) is not None
 
     assert tariff_model.training_series is not None
-    first_hour = tariff_model.training_series.end_time() - pd.Timedelta(hours=2)
+    last_observed = tariff_model.training_series.end_time()
     complete_windspeed_forecast = [
         AssetDatapoint(x=int(timestamp.timestamp() * 1000), y=2.0)
         for timestamp in pd.date_range(
-            start=first_hour,
-            periods=xgboost_multi_variable_config.forecast_periods + 3,
+            end=last_observed,
+            periods=9,
             freq=xgboost_multi_variable_config.forecast_frequency,
             tz="UTC",
         )

@@ -1,4 +1,4 @@
-# Copyright 2025, OpenRemote Inc.
+# Copyright 2026, OpenRemote Inc.
 #
 # This program is free software: you can redistribute it and/or modify
 # it under the terms of the GNU Affero General Public License as
@@ -82,6 +82,13 @@ class ProphetModelProvider(ModelProvider[DartsProphet]):
         if self.config.calendar_timezone:
             dataframe = add_calendar_regressors(dataframe, TIMESTAMP_COLUMN_NAME, self.config.calendar_timezone)
 
+        regressor_columns = [
+            column for column in dataframe.columns if column not in (TIMESTAMP_COLUMN_NAME, VALUE_COLUMN_NAME)
+        ]
+        if regressor_columns:
+            missing_regressors = dataframe[regressor_columns].isna().any(axis=1)
+            dataframe.loc[missing_regressors, VALUE_COLUMN_NAME] = float("nan")
+
         target_series = TimeSeries.from_dataframe(
             dataframe, time_col=TIMESTAMP_COLUMN_NAME, value_cols=[VALUE_COLUMN_NAME]
         )
@@ -127,6 +134,15 @@ class ProphetModelProvider(ModelProvider[DartsProphet]):
             The forecast result.
         """
         model = self.load_model(self.config.id)
+        if model.training_series is None:
+            raise ValueError("Stored model has no training cutoff; retrain before forecasting")
+        first_requested = forecast_dataset.forecast_start_timestamp if forecast_dataset else None
+        periods = TimeUtil.forecast_periods_from_cutoff(
+            model.training_series.end_time(),
+            self.config.forecast_frequency,
+            self.config.forecast_periods,
+            first_requested,
+        )
         future_covariates = None
         if (forecast_dataset and forecast_dataset.covariates) or self.config.calendar_timezone:
             logger.info("Generating forecast with asset and calendar regressors")
@@ -140,7 +156,7 @@ class ProphetModelProvider(ModelProvider[DartsProphet]):
             future_base = pd.DataFrame(
                 {
                     TIMESTAMP_COLUMN_NAME: pd.date_range(
-                        start=start_time, periods=self.config.forecast_periods, freq=self.config.forecast_frequency
+                        start=start_time, periods=periods, freq=self.config.forecast_frequency
                     )
                 }
             )
@@ -167,8 +183,9 @@ class ProphetModelProvider(ModelProvider[DartsProphet]):
                     future_prepared, time_col=TIMESTAMP_COLUMN_NAME, value_cols=available_cols
                 )
 
-        forecast_series = model.predict(n=self.config.forecast_periods, future_covariates=future_covariates)
+        forecast_series = model.predict(n=periods, future_covariates=future_covariates)
         datapoints = _convert_darts_forecast_to_datapoints(forecast_series.to_dataframe())
+        datapoints = datapoints[-self.config.forecast_periods :]
 
         return ForecastResult(
             asset_id=self.config.target.asset_id,

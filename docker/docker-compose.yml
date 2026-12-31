@@ -13,6 +13,9 @@ services:
       - ML_ENVIRONMENT=${ML_ENVIRONMENT} # Environment to run the service in
       - ML_API_ROOT_PATH=${ML_API_ROOT_PATH} # Public path for the back-end (e.g. when behind a reverse proxy)
       - ML_OR_URL=${ML_OR_URL} # OpenRemote URL
+      - ML_OR_DATAPOINT_TIMEZONE=${ML_OR_DATAPOINT_TIMEZONE:-UTC} # Legacy storage timezone; reads skip repeated hours
+      - ML_OR_HISTORY_EXCLUSIONS=${ML_OR_HISTORY_EXCLUSIONS:-[]} # JSON source-history exclusions; see README
+      - ML_OR_ISSUER_URL=${ML_OR_ISSUER_URL:-} # Public Keycloak base URL; defaults to ML_OR_URL/auth
       - ML_OR_KEYCLOAK_URL=${ML_OR_KEYCLOAK_URL} # OpenRemote Keycloak URL
       - ML_OR_SERVICE_USER=${ML_OR_SERVICE_USER} # OpenRemote service user
       - ML_OR_SERVICE_USER_SECRET=${ML_OR_SERVICE_USER_SECRET} # OpenRemote service user secret

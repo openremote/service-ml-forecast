@@ -1,4 +1,4 @@
-# Copyright 2025, OpenRemote Inc.
+# Copyright 2026, OpenRemote Inc.
 #
 # This program is free software: you can redistribute it and/or modify
 # it under the terms of the GNU Affero General Public License as
@@ -16,7 +16,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
 from openremote_client import AssetDatapoint
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class AssetFeatureDatapoints(BaseModel):
@@ -27,6 +27,7 @@ class AssetFeatureDatapoints(BaseModel):
 
     feature_name: str
     datapoints: list[AssetDatapoint]
+    excluded_windows: list[tuple[int, int]] = Field(default_factory=list)
 
 
 class TrainingDataSet(BaseModel):
@@ -46,6 +47,7 @@ class ForecastDataSet(BaseModel):
     """
 
     covariates: list[AssetFeatureDatapoints]
+    forecast_start_timestamp: int | None = None
 
 
 class ForecastResult(BaseModel):

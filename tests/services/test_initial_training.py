@@ -1,4 +1,4 @@
-# Copyright 2025, OpenRemote Inc.
+# Copyright 2026, OpenRemote Inc.
 #
 # This program is free software: you can redistribute it and/or modify
 # it under the terms of the GNU Affero General Public License as
@@ -41,6 +41,64 @@ def scheduler(service: OpenRemoteService) -> module.ModelScheduler:
     result.scheduler.add_listener(result._on_training_job_event, EVENT_JOB_ERROR | EVENT_JOB_EXECUTED)
     result.scheduler.add_listener(result._on_forecast_job_event, EVENT_JOB_ERROR | EVENT_JOB_EXECUTED)
     return result
+
+
+@pytest.mark.parametrize("running_job", ["training", "config-poll"])
+def test_shutdown_drains_jobs_without_callback_deadlock(
+    monkeypatch: pytest.MonkeyPatch,
+    mock_openremote_service: OpenRemoteService,
+    prophet_basic_config: ProphetModelConfig,
+    running_job: str,
+) -> None:
+    started = threading.Event()
+    release = threading.Event()
+    callback_finished = threading.Event()
+    worker = ThreadPoolExecutor(max_workers=1)
+    subject = scheduler(mock_openremote_service)
+    subject.scheduler = BackgroundScheduler(executors={"process_pool": worker})
+    subject.scheduler.add_listener(subject._on_training_job_event, EVENT_JOB_EXECUTED)
+    subject.scheduler.add_listener(lambda _: callback_finished.set(), EVENT_JOB_EXECUTED)
+    monkeypatch.setattr(subject.config_storage, "get_all", Mock(return_value=[]))
+    monkeypatch.setattr(module.ModelScheduler, "_model_is_ready", staticmethod(lambda _: False))
+    job_id = f"{module.TRAINING_JOB_ID_PREFIX}:{prophet_basic_config.id}"
+    initial_run = datetime.datetime.now(datetime.UTC)
+    subject._initial_forecasts[job_id] = initial_run
+
+    def run(*_: object) -> None:
+        started.set()
+        assert release.wait(5)
+        if running_job == "config-poll":
+            subject._poll_configs()
+
+    original_shutdown = worker.shutdown
+
+    def drain_worker(wait: bool = True) -> None:
+        release.set()
+        assert callback_finished.wait(3), "Shutdown blocked a running job or completion callback"
+        original_shutdown(wait)
+
+    subject.scheduler.add_job(
+        run,
+        "interval",
+        hours=1,
+        args=[prophet_basic_config],
+        id=job_id,
+        executor="process_pool",
+        next_run_time=initial_run,
+    )
+    subject.scheduler.start()
+    try:
+        assert started.wait(3)
+        monkeypatch.setattr(worker, "shutdown", drain_worker)
+        subject.stop()
+        assert callback_finished.is_set()
+        assert not subject.scheduler.running
+    finally:
+        release.set()
+        original_shutdown()
+        if subject.scheduler.running:
+            subject.scheduler.shutdown(wait=False)
+        subject.scheduler.wakeup()
 
 
 def assert_training_precedes_forecast(subject: module.ModelScheduler, config: ProphetModelConfig) -> None:

@@ -1,4 +1,4 @@
-# Copyright 2025, OpenRemote Inc.
+# Copyright 2026, OpenRemote Inc.
 #
 # This program is free software: you can redistribute it and/or modify
 # it under the terms of the GNU Affero General Public License as
@@ -25,6 +25,7 @@ import json
 import logging
 import os
 import platform
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -57,6 +58,8 @@ PINNED_MANIFESTS: ContextVar[dict[str, dict[str, Any]] | None] = ContextVar("pin
 class ModelStorageService:
     """Publish a model file first, then atomically point a manifest at it."""
 
+    AUDIT_MAX_BYTES = 1024 * 1024
+    AUDIT_BACKUP_COUNT = 3
     MODEL_FILE_PREFIX = "model"
     DEFAULT_MODEL_FILE_EXTENSION = "pkl"
     FINGERPRINT_EXCLUDED: ClassVar[set[str]] = {
@@ -136,8 +139,14 @@ class ModelStorageService:
                 "training_cutoff": cutoff,
                 "package_versions": self.package_versions(),
             }
+            try:
+                previous = json.loads(self._manifest_path(model_id).read_text(encoding="utf-8"))
+                manifest["previous_artifact"] = previous.get("artifact")
+            except (OSError, json.JSONDecodeError):
+                pass
             self._atomic_json(self._manifest_path(model_id), manifest)
             self._pending_path(model_id).unlink(missing_ok=True)
+            self._prune_artifacts(model_id, manifest)
             logger.info("Published model revision %s for %s", revision, model_id)
         finally:
             temporary.unlink(missing_ok=True)
@@ -168,17 +177,50 @@ class ModelStorageService:
     @contextmanager
     def pin_forecast(self, config: BaseModelConfig) -> Iterator[dict[str, Any]]:
         """Make provider loads use the exact immutable artifact captured here."""
-        manifest = self.get_ready_manifest(config)
-        token = PINNED_MANIFESTS.set({**(PINNED_MANIFESTS.get() or {}), str(config.id): manifest})
+        reader_path = DIRS.ML_MODELS_DATA_DIR / f".model-{config.id}.reader.json"
         try:
-            yield manifest
+            with model_operation_lock(config.id, "reader"):
+                with model_operation_lock(config.id, "publish", wait_seconds=5):
+                    manifest = self.get_ready_manifest(config)
+                    self._atomic_json(reader_path, {"artifact": manifest["artifact"]})
+                token = PINNED_MANIFESTS.set({**(PINNED_MANIFESTS.get() or {}), str(config.id): manifest})
+                try:
+                    yield manifest
+                finally:
+                    PINNED_MANIFESTS.reset(token)
+                    reader_path.unlink(missing_ok=True)
         finally:
-            PINNED_MANIFESTS.reset(token)
+            try:
+                with model_operation_lock(config.id, "publish"):
+                    path = self._manifest_path(config.id)
+                    if path.exists():
+                        self._prune_artifacts(config.id, json.loads(path.read_text(encoding="utf-8")))
+            except (ResourceValidationError, OSError, json.JSONDecodeError):
+                logger.debug("Deferring model retention cleanup for %s", config.id)
+
+    @staticmethod
+    def _prune_artifacts(model_id: UUID, manifest: dict[str, Any]) -> None:
+        retained = {manifest.get("artifact"), manifest.get("previous_artifact")}
+        try:
+            with model_operation_lock(model_id, "reader"):
+                pass
+        except ResourceValidationError:
+            try:
+                reader_path = DIRS.ML_MODELS_DATA_DIR / f".model-{model_id}.reader.json"
+                retained.add(json.loads(reader_path.read_text(encoding="utf-8"))["artifact"])
+            except (OSError, KeyError, json.JSONDecodeError):
+                return
+        pattern = re.compile(rf"model-{model_id}-([0-9a-f]{{32}})\.pkl")
+        for path in DIRS.ML_MODELS_DATA_DIR.glob(f"model-{model_id}-*.pkl"):
+            if pattern.fullmatch(path.name) is None or path.name in retained:
+                continue
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                logger.debug("Deferring model artifact cleanup: %s", path.name)
 
     def get_ready_manifest(self, config: BaseModelConfig) -> dict[str, Any]:
-        """Reject pending, missing, mismatched, or damaged model artifacts."""
-        if self._pending_path(config.id).exists():
-            raise ResourceValidationError(f"Model training is pending for {config.id}")
+        """Keep compatible published models available during unsuccessful retraining."""
         path = self._manifest_path(config.id)
         if not path.exists():
             raise ResourceNotFoundError(f"No published model manifest for {config.id}")
@@ -196,7 +238,6 @@ class ModelStorageService:
             or manifest.get("config_fingerprint") != self.fingerprint(config)
             or manifest.get("target") != config.target.model_dump(mode="json")
             or manifest.get("package_versions") != self.package_versions()
-
         ):
             raise ResourceValidationError(f"Model artifact does not match config {config.id}")
         artifact_name = manifest.get("artifact")
@@ -274,8 +315,15 @@ class ModelStorageService:
             "count": count,
         }
         path = DIRS.ML_MODELS_DATA_DIR / "forecast-audit.jsonl"
-        with path.open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps(entry, sort_keys=True) + "\n")
+        line = json.dumps(entry, sort_keys=True) + "\n"
+        with model_operation_lock("forecast-audit", "append", wait_seconds=5):
+            if path.exists() and path.stat().st_size + len(line.encode("utf-8")) > self.AUDIT_MAX_BYTES:
+                for backup in range(self.AUDIT_BACKUP_COUNT, 0, -1):
+                    source = path if backup == 1 else path.with_suffix(f".jsonl.{backup - 1}")
+                    if source.exists():
+                        os.replace(source, path.with_suffix(f".jsonl.{backup}"))
+            with path.open("a", encoding="utf-8") as stream:
+                stream.write(line)
 
     @staticmethod
     def _atomic_json(path: Path, payload: dict[str, Any]) -> None:

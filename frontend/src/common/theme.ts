@@ -1,4 +1,4 @@
-// Copyright 2025, OpenRemote Inc.
+// Copyright 2026, OpenRemote Inc.
 //
 // This program is free software: you can redistribute it and/or modify
 // it under the terms of the GNU Affero General Public License as
@@ -95,7 +95,7 @@ export async function setRealmTheme(realm: string) {
 
     try {
         const config = (await manager.rest.api.ConfigurationResource.getManagerConfig()).data;
-        const styles = config.realms?.[realm]?.styles;
+        const styles = config.realms?.[realm]?.styles ?? config.realms?.default?.styles;
 
         if (styles) {
             const cssString = styles;

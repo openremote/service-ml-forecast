@@ -1,4 +1,4 @@
-# Copyright 2025, OpenRemote Inc.
+# Copyright 2026, OpenRemote Inc.
 #
 # This program is free software: you can redistribute it and/or modify
 # it under the terms of the GNU Affero General Public License as
@@ -37,6 +37,7 @@ __openremote_client = OpenRemoteClient(
     service_user=ENV.ML_OR_SERVICE_USER,
     service_user_secret=ENV.ML_OR_SERVICE_USER_SECRET,
     verify_SSL=ENV.ML_VERIFY_SSL,
+    raise_on_transient_error=True,
 )
 
 __openremote_service = OpenRemoteService(__openremote_client)

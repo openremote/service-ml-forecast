@@ -1,4 +1,4 @@
-// Copyright 2025, OpenRemote Inc.
+// Copyright 2026, OpenRemote Inc.
 //
 // This program is free software: you can redistribute it and/or modify
 // it under the terms of the GNU Affero General Public License as
@@ -403,27 +403,6 @@ export class PageConfigEditor extends OrElement {
             const assetQuery: Model.AssetQuery = {
                 realm: {
                     name: this.realm
-                },
-                attributes: {
-                    operator: Model.LogicGroupOperator.AND,
-                    items: [
-                        {
-                            meta: [
-                                {
-                                    name: {
-                                        predicateType: 'string',
-                                        match: Model.AssetQueryMatch.EXACT,
-                                        caseSensitive: true,
-                                        value: 'storeDataPoints'
-                                    },
-                                    value: {
-                                        predicateType: 'boolean',
-                                        value: true
-                                    }
-                                }
-                            ]
-                        }
-                    ]
                 }
             };
 
@@ -433,19 +412,21 @@ export class PageConfigEditor extends OrElement {
             // remove attributes that do not have the meta attribute "storeDataPoints" set to true
             assets.forEach((asset) => {
                 Object.values(asset.attributes ?? {}).forEach((attribute) => {
-                    if (attribute.meta?.storeDataPoints !== true) {
+                    if (attribute.meta?.storeDataPoints !== true && !attribute.meta?.agentLink) {
                         delete asset.attributes?.[attribute.name as keyof typeof asset.attributes];
                     }
                 });
             });
 
-            assets.forEach((asset) => {
-                this.assetSelectList.set(asset.id ?? '', asset.name ?? '');
-                this.attributeSelectList.set(
-                    asset.id ?? '',
-                    new Map(Object.entries(asset.attributes ?? {}).map(([key, value]) => [key, value.name ?? '']))
-                );
-            });
+            assets
+                .filter((asset) => Object.keys(asset.attributes ?? {}).length > 0)
+                .forEach((asset) => {
+                    this.assetSelectList.set(asset.id ?? '', asset.name ?? '');
+                    this.attributeSelectList.set(
+                        asset.id ?? '',
+                        new Map(Object.entries(asset.attributes ?? {}).map(([key, value]) => [key, value.name ?? '']))
+                    );
+                });
         } catch (err) {
             console.error(err);
             this.error = `Failed to retrieve assets needed for the forecast configuration`;

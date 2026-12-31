@@ -1,4 +1,4 @@
-# Copyright 2025, OpenRemote Inc.
+# Copyright 2026, OpenRemote Inc.
 #
 # This program is free software: you can redistribute it and/or modify
 # it under the terms of the GNU Affero General Public License as
@@ -20,11 +20,14 @@ import logging
 import math
 import threading
 import time
+from http import HTTPStatus
 from typing import Any
 
+import httpx
 import pandas as pd
 from apscheduler.events import EVENT_JOB_ERROR, EVENT_JOB_EXECUTED, JobExecutionEvent
 from apscheduler.executors.pool import ProcessPoolExecutor, ThreadPoolExecutor
+from apscheduler.jobstores.base import JobLookupError
 from apscheduler.jobstores.memory import MemoryJobStore
 from apscheduler.schedulers.background import BackgroundScheduler
 
@@ -33,7 +36,7 @@ from service_ml_forecast.common.model_lock import model_operation_lock
 from service_ml_forecast.common.singleton import Singleton
 from service_ml_forecast.common.time_util import TimeUtil
 from service_ml_forecast.ml.model_provider_factory import ModelProviderFactory, get_all_covariates
-from service_ml_forecast.models.feature_data_wrappers import ForecastResult
+from service_ml_forecast.models.feature_data_wrappers import ForecastDataSet, ForecastResult
 from service_ml_forecast.models.model_config import ModelConfig
 from service_ml_forecast.models.model_type import ModelTypeEnum
 from service_ml_forecast.services.model_config_service import ModelConfigService
@@ -45,6 +48,7 @@ logger = logging.getLogger(__name__)
 CONFIG_WATCHER_JOB_ID = "model:config-watcher"
 TRAINING_JOB_ID_PREFIX = "model:training"
 FORECAST_JOB_ID_PREFIX = "model:forecast"
+FORECAST_RETRY_JOB_ID_PREFIX = "model:forecast-retry"
 FORECAST_RECOVERY_DELAY_SECONDS = 30
 MAX_FORECAST_RECOVERY_ATTEMPTS = 3
 
@@ -76,6 +80,7 @@ class ModelScheduler(Singleton):
         self._forecast_recovery_attempts: dict[str, int] = {}
         self._initial_forecasts: dict[str, datetime.datetime] = {}
         self._scheduling_lock = threading.RLock()
+        self._stopping = False
         self.scheduler.add_listener(self._on_forecast_job_event, EVENT_JOB_ERROR | EVENT_JOB_EXECUTED)
         self.scheduler.add_listener(self._on_training_job_event, EVENT_JOB_ERROR | EVENT_JOB_EXECUTED)
 
@@ -91,57 +96,93 @@ class ModelScheduler(Singleton):
         if not event.job_id.startswith(TRAINING_JOB_ID_PREFIX + ":"):
             return
         with self._scheduling_lock:
-            initial_run = self._initial_forecasts.get(event.job_id)
-            if initial_run is None:
-                return
-            job = self.scheduler.get_job(event.job_id)
-            if job is None or not job.args or not job.args[0].enabled:
-                return
-            if event.scheduled_run_time != initial_run:
-                next_run = datetime.datetime.now(datetime.UTC)
-                self._initial_forecasts[event.job_id] = next_run
-                self.scheduler.modify_job(event.job_id, next_run_time=next_run)
-                return
-            self._initial_forecasts.pop(event.job_id, None)
-            if event.exception is not None:
-                return
-            config = job.args[0]
-            if not self._model_is_ready(config):
-                logger.warning(
-                    "Training did not produce a ready model for %s; retaining its regular schedule", config.id
-                )
-                return
-            forecast_job_id = f"{FORECAST_JOB_ID_PREFIX}:{config.id}"
-            if self.scheduler.get_job(forecast_job_id) is not None:
-                self.scheduler.modify_job(forecast_job_id, next_run_time=datetime.datetime.now(datetime.UTC))
+            if not self._stopping:
+                self._handle_training_job_event(event)
 
-    def _on_forecast_job_event(self, event: JobExecutionEvent) -> None:
-        """Retry transient dependency failures without waiting a full forecast interval.
-
-        Reuse the existing job, arguments and publication checks. Invalid input,
-        model and configuration errors retain the normal schedule. Three quick
-        retries bound a continuous outage; success resets the recovery budget.
-        """
-        if not event.job_id.startswith(FORECAST_JOB_ID_PREFIX + ":"):
-            return
-        if event.exception is None:
-            self._forecast_recovery_attempts.pop(event.job_id, None)
-            return
-        error = event.exception
-        transient = isinstance(error, ConnectionError | TimeoutError)
-        if not transient:
+    def _handle_training_job_event(self, event: JobExecutionEvent) -> None:
+        initial_run = self._initial_forecasts.get(event.job_id)
+        if initial_run is None:
             return
         job = self.scheduler.get_job(event.job_id)
         if job is None or not job.args or not job.args[0].enabled:
             return
-        attempts = self._forecast_recovery_attempts.get(event.job_id, 0)
-        if attempts >= MAX_FORECAST_RECOVERY_ATTEMPTS:
-            logger.warning("Quick recovery exhausted for %s; retaining its regular schedule", event.job_id)
+        if event.scheduled_run_time != initial_run:
+            next_run = datetime.datetime.now(datetime.UTC)
+            self._initial_forecasts[event.job_id] = next_run
+            self.scheduler.modify_job(event.job_id, next_run_time=next_run)
             return
-        self._forecast_recovery_attempts[event.job_id] = attempts + 1
+        self._initial_forecasts.pop(event.job_id, None)
+        if event.exception is not None:
+            return
+        config = job.args[0]
+        if not self._model_is_ready(config):
+            logger.warning("Training did not produce a ready model for %s; retaining its regular schedule", config.id)
+            return
+        forecast_job_id = f"{FORECAST_JOB_ID_PREFIX}:{config.id}"
+        if self.scheduler.get_job(forecast_job_id) is not None:
+            self.scheduler.modify_job(forecast_job_id, next_run_time=datetime.datetime.now(datetime.UTC))
+
+    def _on_forecast_job_event(self, event: JobExecutionEvent) -> None:
+        with self._scheduling_lock:
+            if not self._stopping:
+                self._handle_forecast_job_event(event)
+
+    def _handle_forecast_job_event(self, event: JobExecutionEvent) -> None:
+        primary_id = event.job_id
+        if primary_id.startswith(FORECAST_RETRY_JOB_ID_PREFIX + ":"):
+            config_id = primary_id.removeprefix(FORECAST_RETRY_JOB_ID_PREFIX + ":").split(":", 1)[0]
+            primary_id = f"{FORECAST_JOB_ID_PREFIX}:{config_id}"
+        if not primary_id.startswith(FORECAST_JOB_ID_PREFIX + ":"):
+            return
+        if event.exception is None:
+            if event.retval is True:
+                self._forecast_recovery_attempts.pop(primary_id, None)
+                self._remove_forecast_retry(primary_id, exclude=event.job_id)
+            return
+        error = event.exception
+        transient = isinstance(error, ConnectionError | TimeoutError | httpx.TransportError) or (
+            isinstance(error, httpx.HTTPStatusError)
+            and (
+                error.response.status_code == HTTPStatus.TOO_MANY_REQUESTS
+                or error.response.status_code >= HTTPStatus.INTERNAL_SERVER_ERROR
+            )
+        )
+        if not transient:
+            return
+        job = self.scheduler.get_job(primary_id)
+        if job is None or not job.args or not job.args[0].enabled:
+            return
+        attempts = self._forecast_recovery_attempts.get(primary_id, 0)
+        if attempts >= MAX_FORECAST_RECOVERY_ATTEMPTS:
+            logger.warning("Quick recovery exhausted for %s; retaining its regular schedule", primary_id)
+            return
+        self._remove_forecast_retry(primary_id, exclude=event.job_id)
+        self._forecast_recovery_attempts[primary_id] = attempts + 1
         retry_at = datetime.datetime.now(datetime.UTC) + datetime.timedelta(seconds=FORECAST_RECOVERY_DELAY_SECONDS)
-        self.scheduler.modify_job(event.job_id, next_run_time=retry_at)
-        logger.info("Retrying %s after a transient dependency failure (attempt %s)", event.job_id, attempts + 1)
+        self.scheduler.add_job(
+            job.func,
+            trigger="date",
+            run_date=retry_at,
+            args=job.args,
+            kwargs=job.kwargs,
+            executor=job.executor,
+            id=primary_id.replace(FORECAST_JOB_ID_PREFIX + ":", FORECAST_RETRY_JOB_ID_PREFIX + ":", 1)
+            + f":{attempts + 1}",
+            replace_existing=True,
+            misfire_grace_time=None,
+        )
+        logger.info("Retrying %s after a transient dependency failure (attempt %s)", primary_id, attempts + 1)
+
+    def _remove_forecast_retry(self, primary_id: str, *, exclude: str = "") -> None:
+        prefix = primary_id.replace(FORECAST_JOB_ID_PREFIX + ":", FORECAST_RETRY_JOB_ID_PREFIX + ":", 1)
+        for attempt in range(1, MAX_FORECAST_RECOVERY_ATTEMPTS + 1):
+            retry_id = f"{prefix}:{attempt}"
+            if retry_id == exclude:
+                continue
+            try:
+                self.scheduler.remove_job(retry_id)
+            except JobLookupError:
+                pass
 
     def start(self) -> None:
         """Start the scheduler for model training and forecasting.
@@ -152,6 +193,8 @@ class ModelScheduler(Singleton):
             logger.warning("Scheduler for Model Training already running")
             return
 
+        with self._scheduling_lock:
+            self._stopping = False
         self.scheduler.start()
         self._poll_configs()
 
@@ -167,6 +210,8 @@ class ModelScheduler(Singleton):
     def stop(self) -> None:
         """Stop the scheduler, does not interrupt any running jobs."""
 
+        with self._scheduling_lock:
+            self._stopping = True
         if self.scheduler.running:
             self.scheduler.shutdown()
 
@@ -214,6 +259,8 @@ class ModelScheduler(Singleton):
         if not self._is_job_scheduling_needed(job_id, config):
             return
 
+        self._remove_forecast_retry(job_id)
+        self._forecast_recovery_attempts.pop(job_id, None)
         initial_run = {"next_run_time": datetime.datetime.now(datetime.UTC)} if self._model_is_ready(config) else {}
         if initial_run:
             self._initial_forecasts.pop(f"{TRAINING_JOB_ID_PREFIX}:{config.id}", None)
@@ -234,6 +281,8 @@ class ModelScheduler(Singleton):
         """Poll for configurations and schedule the jobs based on the new configs"""
 
         with self._scheduling_lock:
+            if self._stopping:
+                return
             configs = self.config_storage.get_all()
             self._cleanup_stale_jobs(configs)
 
@@ -250,7 +299,13 @@ class ModelScheduler(Singleton):
         training_jobs = [f"{TRAINING_JOB_ID_PREFIX}:{config.id}" for config in configs if config.enabled]
         forecast_jobs = [f"{FORECAST_JOB_ID_PREFIX}:{config.id}" for config in configs if config.enabled]
 
-        expected_jobs = training_jobs + forecast_jobs + [CONFIG_WATCHER_JOB_ID]
+        retry_jobs = [
+            f"{FORECAST_RETRY_JOB_ID_PREFIX}:{config.id}:{attempt}"
+            for config in configs
+            if config.enabled
+            for attempt in range(1, MAX_FORECAST_RECOVERY_ATTEMPTS + 1)
+        ]
+        expected_jobs = training_jobs + forecast_jobs + retry_jobs + [CONFIG_WATCHER_JOB_ID]
 
         for job in self.scheduler.get_jobs():
             if job.id not in expected_jobs:
@@ -336,15 +391,15 @@ def _run_model_training_job(config: ModelConfig, data_service: OpenRemoteService
     )
 
 
-def _model_forecast_job(config: ModelConfig, data_service: OpenRemoteService) -> None:
+def _model_forecast_job(config: ModelConfig, data_service: OpenRemoteService) -> bool:
     with model_operation_lock(config.id, "forecast"):
         with ModelStorageService().pin_forecast(config) as manifest:
-            _run_model_forecast_job(config, data_service, manifest)
+            return _run_model_forecast_job(config, data_service, manifest)
 
 
 def _run_model_forecast_job(
     config: ModelConfig, data_service: OpenRemoteService, generating_manifest: dict[str, Any]
-) -> None:
+) -> bool:
     """Model forecast job. Constructs the model provider, retrieves the forecast dataset,
     generates the forecast, and writes the forecasted datapoints to OpenRemote.
 
@@ -370,7 +425,13 @@ def _run_model_forecast_job(
             f"Asset ID: {config.target.asset_id}, Attribute: {config.target.attribute_name}, "
             f"Covariates: {', '.join(r.attribute_name for r in all_covariates)}"
         )
-        return
+        return False
+
+    if forecast_dataset is None:
+        forecast_dataset = ForecastDataSet(covariates=[])
+    frequency = pd.tseries.frequencies.to_offset(config.forecast_frequency)
+    first_future = pd.Timestamp(TimeUtil.get_timestamp_ms(), unit="ms").floor(config.forecast_frequency) + frequency
+    forecast_dataset.forecast_start_timestamp = int(first_future.value // 1_000_000)
 
     # Generate the forecast
     forecast = provider.generate_forecast(forecast_dataset)
@@ -395,7 +456,7 @@ def _run_model_forecast_job(
             f"Asset ID: {config.target.asset_id}, Attribute: {config.target.attribute_name}, "
             f"Forecast Size: {len(forecast.datapoints)}, "
         )
-        return
+        return False
 
     storage.record_forecast(
         config,
@@ -417,6 +478,8 @@ def _run_model_forecast_job(
         f"First datapoint datetime: {first_datapoint_datetime}, Last datapoint datetime: {last_datapoint_datetime}, "
         f"Asset ID: {config.target.asset_id}, Attribute: {config.target.attribute_name}"
     )
+
+    return True
 
 
 def _validate_forecast_before_write(config: ModelConfig, forecast: ForecastResult, training_cutoff: str | None) -> None:
@@ -441,7 +504,8 @@ def _validate_forecast_before_write(config: ModelConfig, forecast: ForecastResul
         # Darts stores the end of its already-resampled training series.
         if config.type == ModelTypeEnum.WEA:
             cutoff = cutoff.floor(config.forecast_frequency)
-        expected_first = cutoff + frequency
+        next_future = pd.Timestamp(TimeUtil.get_timestamp_ms(), unit="ms").floor(config.forecast_frequency) + frequency
+        expected_first = max(cutoff + frequency, next_future)
         if points[0].x != expected_first.value // 1_000_000:
             raise ValueError("Forecast start differs from the trained horizon")
     except (ValueError, TypeError, OverflowError) as error:

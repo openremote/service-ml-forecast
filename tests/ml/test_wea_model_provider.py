@@ -165,3 +165,12 @@ def test_wea_shared_endpoint_belongs_to_older_bucket() -> None:
     )
     forecast = WEAModelProvider(cfg).train_model(data).predict()
     assert forecast[-1].y == pytest.approx(40 * (2 / 3) + 20 * (1 / 3))
+
+
+def test_wea_never_samples_from_explicitly_excluded_history() -> None:
+    data = history()
+    sample = ISSUE - 168 * HOUR + HOUR
+    data.target.excluded_windows = [(sample, sample + HOUR - 1)]
+    data.target.datapoints = [point for point in data.target.datapoints if not sample <= point.x < sample + HOUR]
+    with pytest.raises(ValueError, match="excluded history"):
+        WEAModelProvider(config()).train_model(data)

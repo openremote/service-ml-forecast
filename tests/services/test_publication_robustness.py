@@ -35,7 +35,8 @@ def publication_case(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyP
     audit = Mock()
     monkeypatch.setattr(scheduler, "ModelConfigService", lambda *_: configs)
     monkeypatch.setattr(ModelProviderFactory, "create_provider", lambda *_: provider)
-    monkeypatch.setattr(TimeUtil, "get_timestamp_ms", lambda: points[0].x - 1)
+    issue_timestamp = points[0].x - 1
+    monkeypatch.setattr(TimeUtil, "get_timestamp_ms", lambda: issue_timestamp)
     monkeypatch.setattr(ModelStorageService, "record_forecast", audit)
     return current, service, provider, configs, audit, result
 
@@ -109,15 +110,14 @@ def test_configuration_change_during_prediction_blocks_publication(
     audit.assert_not_called()
 
 
-def test_history_timeout_keeps_previous_artifact_blocked(publication_case: PublicationCase) -> None:
+def test_history_timeout_keeps_compatible_previous_artifact_available(publication_case: PublicationCase) -> None:
     current, service, _, _, audit, _ = publication_case
     service.get_training_dataset = Mock(side_effect=TimeoutError("simulated history timeout"))
     with pytest.raises(TimeoutError):
         scheduler._model_training_job(current, service)
-    with pytest.raises(ResourceValidationError, match="pending"):
-        scheduler._model_forecast_job(current, service)
-    service.write_predicted_datapoints.assert_not_called()
-    audit.assert_not_called()
+    scheduler._model_forecast_job(current, service)
+    service.write_predicted_datapoints.assert_called_once()
+    audit.assert_called_once()
 
 
 @pytest.mark.parametrize("shift_ms", [3_600_000, 17 * 60_000])

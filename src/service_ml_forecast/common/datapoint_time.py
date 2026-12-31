@@ -27,7 +27,15 @@ DAY_MS = 24 * HOUR_MS
 
 
 def require_unambiguous_window(first_ms: int, last_ms: int, timezone_name: str) -> None:
-    """Reject any overlap with either occurrence of a backward clock interval.
+    if ambiguous_windows(first_ms, last_ms, timezone_name):
+        raise ResourceValidationError(
+            f"Manager datapoint window includes ambiguous local time in {timezone_name}; "
+            "both repeated clock hours require verified UTC-preserving storage/source data"
+        )
+
+
+def ambiguous_windows(first_ms: int, last_ms: int, timezone_name: str) -> list[tuple[int, int]]:
+    """Locate any overlap with either occurrence of a backward clock interval.
 
     Bounds are inclusive. Inspect transitions beyond the requested bounds too:
     the first occurrence precedes the actual offset change. UTC transports do
@@ -37,7 +45,8 @@ def require_unambiguous_window(first_ms: int, last_ms: int, timezone_name: str) 
         raise ResourceValidationError("Datapoint UTC window is reversed")
     zone = ZoneInfo(timezone_name)
     if timezone_name in {"UTC", "Etc/UTC", "GMT", "Etc/GMT"}:
-        return
+        return []
+    windows = []
 
     def offset(ms: int) -> timedelta:
         result = datetime.fromtimestamp(ms / 1000, UTC).astimezone(zone).utcoffset()
@@ -60,8 +69,23 @@ def require_unambiguous_window(first_ms: int, last_ms: int, timezone_name: str) 
                     high = middle
             repeated_ms = int((previous - current).total_seconds() * 1000)
             if first_ms < high + repeated_ms and last_ms >= high - repeated_ms:
-                raise ResourceValidationError(
-                    f"Manager datapoint window includes ambiguous local time in {timezone_name}; "
-                    "both repeated clock hours require verified UTC-preserving storage/source data"
-                )
+                windows.append((max(first_ms, high - repeated_ms), min(last_ms, high + repeated_ms - 1)))
         cursor, previous = following, current
+
+    return windows
+
+
+def usable_windows(first_ms: int, last_ms: int, excluded: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    if last_ms < first_ms:
+        raise ResourceValidationError("Datapoint UTC window is reversed")
+    cursor = first_ms
+    windows = []
+    for first, last in sorted(excluded):
+        if last < cursor or first > last_ms:
+            continue
+        if cursor < first:
+            windows.append((cursor, first - 1))
+        cursor = max(cursor, last + 1)
+    if cursor <= last_ms:
+        windows.append((cursor, last_ms))
+    return windows

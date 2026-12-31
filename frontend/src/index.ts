@@ -1,4 +1,4 @@
-// Copyright 2025, OpenRemote Inc.
+// Copyright 2026, OpenRemote Inc.
 //
 // This program is free software: you can redistribute it and/or modify
 // it under the terms of the GNU Affero General Public License as
@@ -41,7 +41,7 @@ const DEFAULT_MANAGER_CONFIG: ManagerConfig = {
     realm: undefined,
     consoleAutoEnable: true,
     loadTranslations: ['or'],
-    eventProviderType: EventProviderType.POLLING
+    eventProviderType: EventProviderType.WEBSOCKET
 };
 
 async function init() {

@@ -1,4 +1,4 @@
-# Copyright 2025, OpenRemote Inc.
+# Copyright 2026, OpenRemote Inc.
 #
 # This program is free software: you can redistribute it and/or modify
 # it under the terms of the GNU Affero General Public License as
@@ -20,7 +20,7 @@ import math
 
 from openremote_client import AssetDatapoint, BasicAsset, OpenRemoteClient, Realm
 
-from service_ml_forecast.common.datapoint_time import require_unambiguous_window
+from service_ml_forecast.common.datapoint_time import ambiguous_windows, require_unambiguous_window, usable_windows
 from service_ml_forecast.common.exceptions import ResourceValidationError
 from service_ml_forecast.common.time_util import TimeUtil
 from service_ml_forecast.config import ENV
@@ -95,7 +95,6 @@ class OpenRemoteService:
         start_timestamp = TimeUtil.get_period_start_timestamp_ms(config.target.training_data_period)
         end_timestamp = TimeUtil.get_timestamp_ms()
 
-
         # Retrieve target feature datapoints from OpenRemote with chunking if needed
         datapoints = self._get_historical_datapoints(
             config.target.asset_id,
@@ -114,6 +113,9 @@ class OpenRemoteService:
         target_feature_datapoints = AssetFeatureDatapoints(
             feature_name=config.target.attribute_name,
             datapoints=datapoints,
+            excluded_windows=self._history_exclusions(
+                config.target.asset_id, config.target.attribute_name, start_timestamp, end_timestamp
+            ),
         )
 
         covariates: list[AssetFeatureDatapoints] = []
@@ -125,7 +127,6 @@ class OpenRemoteService:
                 covariate_datapoints: list[AssetDatapoint] | None
                 # Get the start timestamp for the covariate historical data
                 start_timestamp = TimeUtil.get_period_start_timestamp_ms(covariate.training_data_period)
-
 
                 covariate_datapoints = self._get_historical_datapoints(
                     covariate.asset_id,
@@ -148,6 +149,9 @@ class OpenRemoteService:
                     AssetFeatureDatapoints(
                         feature_name=covariate.get_feature_name(),
                         datapoints=covariate_datapoints,
+                        excluded_windows=self._history_exclusions(
+                            covariate.asset_id, covariate.attribute_name, start_timestamp, end_timestamp
+                        ),
                     ),
                 )
 
@@ -172,18 +176,31 @@ class OpenRemoteService:
         Returns:
             List of historical datapoints or None if failed.
         """
-        require_unambiguous_window(from_timestamp, to_timestamp, ENV.ML_OR_DATAPOINT_TIMEZONE)
-        for exclusion in ENV.ML_OR_HISTORY_EXCLUSIONS:
-            if (
-                asset_id == exclusion.asset_id
-                and attribute_name == exclusion.attribute_name
-                and from_timestamp <= exclusion.last_ms
-                and to_timestamp >= exclusion.first_ms
-            ):
-                raise ResourceValidationError(
-                    f"Historical input overlaps excluded source history: {exclusion.reason} "
-                    f"({exclusion.first_ms}..{exclusion.last_ms} UTC ms)"
-                )
+        excluded = self._history_exclusions(asset_id, attribute_name, from_timestamp, to_timestamp)
+        datapoints = []
+        for first, last in usable_windows(from_timestamp, to_timestamp, excluded):
+            chunk = self._read_historical_window(asset_id, attribute_name, first, last)
+            if chunk is None:
+                return None
+            datapoints.extend(chunk)
+        return datapoints
+
+    @staticmethod
+    def _history_exclusions(asset_id: str, attribute_name: str, first: int, last: int) -> list[tuple[int, int]]:
+        windows = ambiguous_windows(first, last, ENV.ML_OR_DATAPOINT_TIMEZONE)
+        windows.extend(
+            (exclusion.first_ms, exclusion.last_ms)
+            for exclusion in ENV.ML_OR_HISTORY_EXCLUSIONS
+            if asset_id == exclusion.asset_id
+            and attribute_name == exclusion.attribute_name
+            and first <= exclusion.last_ms
+            and last >= exclusion.first_ms
+        )
+        return windows
+
+    def _read_historical_window(
+        self, asset_id: str, attribute_name: str, from_timestamp: int, to_timestamp: int
+    ) -> list[AssetDatapoint] | None:
         months_diff = TimeUtil.months_between_timestamps(from_timestamp, to_timestamp)
 
         # Single requests for sub-monthly periods
@@ -237,10 +254,14 @@ class OpenRemoteService:
     def _get_predicted_datapoints(
         self, asset_id: str, attribute_name: str, first: int, last: int
     ) -> list[AssetDatapoint] | None:
-        require_unambiguous_window(first, last, ENV.ML_OR_DATAPOINT_TIMEZONE)
-        points = self.client.assets.get_predicted_datapoints(asset_id, attribute_name, first, last)
-        self._check_returned_bounds(points, first, last)
-        return points
+        datapoints = []
+        for start, end in usable_windows(first, last, ambiguous_windows(first, last, ENV.ML_OR_DATAPOINT_TIMEZONE)):
+            points = self.client.assets.get_predicted_datapoints(asset_id, attribute_name, start, end)
+            if points is None:
+                return None
+            self._check_returned_bounds(points, start, end)
+            datapoints.extend(points)
+        return datapoints
 
     def get_forecast_dataset(self, config: ModelConfig) -> ForecastDataSet | None:
         """Get the forecast dataset for a given model configuration.
@@ -270,13 +291,14 @@ class OpenRemoteService:
                 # Get the start timestamp for the regressor
                 start_timestamp = TimeUtil.get_period_start_timestamp_ms(future_covariate.training_data_period)
 
+                forecast_end = TimeUtil.pd_future_timestamp(
+                    config.forecast_periods + extra_future_steps, config.forecast_frequency
+                )
                 future_covariate_datapoints = self._get_predicted_datapoints(
                     future_covariate.asset_id,
                     future_covariate.attribute_name,
                     start_timestamp,
-                    TimeUtil.pd_future_timestamp(
-                        config.forecast_periods + extra_future_steps, config.forecast_frequency
-                    ),
+                    forecast_end,
                 )
 
                 if future_covariate_datapoints is None:
@@ -290,6 +312,7 @@ class OpenRemoteService:
                     AssetFeatureDatapoints(
                         feature_name=future_covariate.get_feature_name(),
                         datapoints=future_covariate_datapoints,
+                        excluded_windows=ambiguous_windows(start_timestamp, forecast_end, ENV.ML_OR_DATAPOINT_TIMEZONE),
                     ),
                 )
 
@@ -317,6 +340,12 @@ class OpenRemoteService:
                     AssetFeatureDatapoints(
                         feature_name=past_covariate.get_feature_name(),
                         datapoints=past_covariate_datapoints,
+                        excluded_windows=self._history_exclusions(
+                            past_covariate.asset_id,
+                            past_covariate.attribute_name,
+                            start_timestamp,
+                            TimeUtil.get_timestamp_ms(),
+                        ),
                     ),
                 )
 

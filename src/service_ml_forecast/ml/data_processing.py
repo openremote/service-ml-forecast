@@ -1,4 +1,4 @@
-# Copyright 2025, OpenRemote Inc.
+# Copyright 2026, OpenRemote Inc.
 #
 # This program is free software: you can redistribute it and/or modify
 # it under the terms of the GNU Affero General Public License as
@@ -66,6 +66,7 @@ def resample_and_interpolate(
     frequency: str,
     time_col_name: str,
     value_col_name: str,
+    excluded_windows: list[tuple[int, int]] | None = None,
 ) -> pd.DataFrame | None:
     """Resample and interpolate time series data to specified frequency.
 
@@ -97,15 +98,32 @@ def resample_and_interpolate(
 
     try:
         df_resampled = timeseries_df.resample(frequency).mean()
-        df_filled = df_resampled.interpolate(method="time", limit=2, limit_area="inside")
+        cadence = cast(pd.Timedelta, timeseries_df.index.to_series().diff().dropna().median())
+        step = pd.tseries.frequencies.to_offset(frequency)
+        limit = max(2, int(cadence.value // step.nanos) - 1)
+        missing = df_resampled[value_col_name].isna()
+        gap_sizes = missing.groupby((~missing).cumsum()).transform("sum")
+        interpolated = df_resampled.interpolate(method="time", limit_area="inside")
+        df_filled = df_resampled.where(~(missing & (gap_sizes <= limit)), interpolated)
     except ValueError as e:
         logger.error(f"Resampling failed for '{value_col_name}': {e}")
         return timeseries_df.reset_index()
 
     if df_filled[value_col_name].isna().any():
-        logger.error(f"Interpolation incomplete for '{value_col_name}' - critical data issue")
+        logger.info("Preserving unresolved gaps in %s for model-specific preparation", value_col_name)
 
-    return df_filled.reset_index()
+    result = df_filled.reset_index()
+    _mask_excluded_windows(result, frequency, time_col_name, value_col_name, excluded_windows or [])
+    return result
+
+
+def _mask_excluded_windows(
+    frame: DataFrame, frequency: str, time_col: str, value_col: str, windows: list[tuple[int, int]]
+) -> None:
+    times = frame[time_col].astype("int64") // 1_000_000
+    step_ms = pd.tseries.frequencies.to_offset(frequency).nanos // 1_000_000
+    for first, last in windows:
+        frame.loc[(times <= last) & (times + step_ms > first), value_col] = np.nan
 
 
 def align_training_data(
@@ -124,7 +142,11 @@ def align_training_data(
     dataframes = []
 
     target_df = resample_and_interpolate(
-        target.datapoints, frequency, time_col_name=timestamp_col, value_col_name=value_col
+        target.datapoints,
+        frequency,
+        time_col_name=timestamp_col,
+        value_col_name=value_col,
+        excluded_windows=target.excluded_windows,
     )
     if target_df is None:
         logger.error("Target data resampling failed")
@@ -136,7 +158,11 @@ def align_training_data(
     if regressors:
         for regressor in regressors:
             regressor_df = resample_and_interpolate(
-                regressor.datapoints, frequency, time_col_name=timestamp_col, value_col_name=regressor.feature_name
+                regressor.datapoints,
+                frequency,
+                time_col_name=timestamp_col,
+                value_col_name=regressor.feature_name,
+                excluded_windows=regressor.excluded_windows,
             )
             if regressor_df is not None and not regressor_df.empty:
                 logger.info(f"Regressor '{regressor.feature_name}' resampled: {len(regressor_df)} points")
@@ -158,15 +184,6 @@ def align_training_data(
                 result = result.merge(regressor_df, on=timestamp_col, how="left")
 
     result = result.set_index(timestamp_col).reindex(full_index)
-    numeric_columns = result.select_dtypes(include=["float64", "int64"]).columns
-
-    if len(numeric_columns) > 0:
-        missing = result[numeric_columns].isna().any(axis=1)
-        if missing.any():
-            last_missing = result.index[missing][-1]
-            logger.warning("Using contiguous training suffix after unresolved gap at %s", last_missing)
-            result = result.loc[result.index > last_missing]
-
     result = result.reset_index().rename(columns={"index": timestamp_col})
 
     return cast(DataFrame, result)
@@ -199,8 +216,12 @@ def align_forecast_data(
         if not regressor.datapoints:
             raise ValueError(f"Regressor '{regressor.feature_name}' has no forecast data")
 
-        regressor_dataframe = convert_datapoints_to_dataframe(
-            regressor.datapoints, time_col_name=timestamp_col, value_col_name=regressor.feature_name
+        regressor_dataframe = resample_and_interpolate(
+            regressor.datapoints,
+            frequency,
+            time_col_name=timestamp_col,
+            value_col_name=regressor.feature_name,
+            excluded_windows=regressor.excluded_windows,
         )
 
         if regressor_dataframe is None or regressor_dataframe.empty:
@@ -208,9 +229,18 @@ def align_forecast_data(
 
         logger.info(f"Regressor '{regressor.feature_name}' resampled: {len(regressor_dataframe)} points")
 
-        regressor_dataframe = regressor_dataframe.set_index(timestamp_col).resample(frequency).mean()
-        regressor_dataframe = regressor_dataframe.reindex(prepared_future_df[timestamp_col])
-        regressor_dataframe = regressor_dataframe.reset_index()
+        regressor_dataframe = regressor_dataframe.set_index(timestamp_col)
+        aligned = regressor_dataframe.reindex(prepared_future_df[timestamp_col])
+        source_times = pd.to_datetime(sorted({point.x for point in regressor.datapoints}), unit="ms")
+        if len(source_times) > 1:
+            cadence = cast(pd.Timedelta, pd.Series(source_times).diff().dropna().median())
+            last_source = source_times[-1]
+            held_tail = (aligned.index > last_source) & (aligned.index < last_source + cadence)
+            aligned.loc[held_tail, regressor.feature_name] = regressor_dataframe[regressor.feature_name].iloc[-1]
+        regressor_dataframe = aligned.reset_index()
+        _mask_excluded_windows(
+            regressor_dataframe, frequency, timestamp_col, regressor.feature_name, regressor.excluded_windows
+        )
 
         if regressor_dataframe[regressor.feature_name].isna().any():
             raise ValueError(f"Regressor '{regressor.feature_name}' does not cover the full forecast window")

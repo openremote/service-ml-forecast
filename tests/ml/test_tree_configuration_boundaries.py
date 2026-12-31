@@ -110,3 +110,44 @@ def test_tree_output_preserves_whole_millisecond_timestamps() -> None:
     index = pd.date_range("2026-09-01T00:00:00.123", periods=4, freq="250ms")
     result = _convert_darts_forecast_to_datapoints(pd.DataFrame({"value": [1.0] * 4}, index=index))
     assert [point.x for point in result] == [timestamp.value // 1_000_000 for timestamp in index]
+
+
+PAST = [{"asset_id": "p" * 22, "attribute_name": "power"}]
+
+
+@pytest.mark.parametrize("config_class", CONFIG_CLASSES)
+@pytest.mark.parametrize("lags", [None, 24, [-1], [-24, -23]])
+def test_past_regressors_reject_missing_or_unavailable_future_observations(
+    config_class: type[XGBoostModelConfig] | type[LightGBMModelConfig], lags: int | list[int] | None
+) -> None:
+    with pytest.raises(ValidationError, match="past"):
+        config_class.model_validate(BASE | {"past_covariates": PAST, "lags_past_covariates": lags})
+
+
+@pytest.mark.parametrize("model_type", ["xgboost", "lightgbm"])
+@pytest.mark.parametrize("lags", [None, 24, [-23]])
+def test_api_rejects_unusable_past_regressors(
+    mock_test_client: TestClient, model_type: str, lags: int | list[int] | None
+) -> None:
+    response = mock_test_client.post(
+        "/api/master/configs", json=BASE | {"type": model_type, "past_covariates": PAST, "lags_past_covariates": lags}
+    )
+    assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
+    assert "past" in response.text.lower()
+    assert mock_test_client.get("/api/master/configs").json() == []
+
+
+@pytest.mark.parametrize("config_class", CONFIG_CLASSES)
+@pytest.mark.parametrize(("horizon", "chunk", "lags"), [(24, 1, [-24]), (24, 6, [-19]), (24, 24, 24), (6, 24, [-1])])
+def test_past_regressors_accept_observed_only_boundary(
+    config_class: type[XGBoostModelConfig] | type[LightGBMModelConfig], horizon: int, chunk: int, lags: int | list[int]
+) -> None:
+    config_class.model_validate(
+        BASE
+        | {
+            "forecast_periods": horizon,
+            "output_chunk_length": chunk,
+            "past_covariates": PAST,
+            "lags_past_covariates": lags,
+        }
+    )

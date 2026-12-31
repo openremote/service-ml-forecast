@@ -1,4 +1,4 @@
-// Copyright 2025, OpenRemote Inc.
+// Copyright 2026, OpenRemote Inc.
 //
 // This program is free software: you can redistribute it and/or modify
 // it under the terms of the GNU Affero General Public License as
@@ -20,6 +20,7 @@ import { css, html, TemplateResult } from 'lit';
 import { customElement, property } from 'lit/decorators.js';
 import { ModelConfig } from '../services/models';
 import { getRootPath } from '../common/util';
+import { Util } from '@openremote/core';
 import { Router } from '@vaadin/router';
 import { InputType } from '@openremote/or-mwc-components/or-mwc-input';
 import * as Model from '@openremote/model';
@@ -185,7 +186,7 @@ export class ConfigsTable extends OrMwcTable {
                 { prophet: 'Prophet', xgboost: 'XGBoost', lightgbm: 'LightGBM', wea: 'Weighted Exponential Average' }[config.type] ??
                     config.type,
                 this.getAssetNameTemplate(config.target.asset_id),
-                config.target.attribute_name,
+                Util.camelCaseToSentenceCase(config.target.attribute_name),
                 this.getActionsRowTemplate(config)
             ]
         }));

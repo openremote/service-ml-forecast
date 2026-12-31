@@ -20,7 +20,7 @@
   "forecast_frequency": "1h",
   "forecast_periods": 7,
   "lags": 3,
-  "lags_past_covariates": [-1, -2, -3],
+  "lags_past_covariates": [-7, -8, -9],
   "output_chunk_length": 1,
   "n_estimators": 100,
   "max_depth": 6,

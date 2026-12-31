@@ -227,11 +227,8 @@ def test_forecast_execution(
             side_effect=lambda _: respx.MockResponse(HTTPStatus.OK, json=json.loads(route.calls[-1].request.content))
         )
 
-        monkeypatch.setattr(TimeUtil, "get_timestamp_ms", lambda: 0)
         _model_forecast_job(trained_basic_model, mock_openremote_service)
         assert route.called
-
-
 
 
 def test_forecast_execution_with_regressor(
@@ -283,7 +280,6 @@ def test_forecast_execution_with_regressor(
             return_value=respx.MockResponse(HTTPStatus.OK, json=regressor_forecast_datapoints),
         )
 
-        monkeypatch.setattr(TimeUtil, "get_timestamp_ms", lambda: 0)
         _model_forecast_job(trained_regressor_model, mock_openremote_service)
         assert route.called
 
@@ -294,6 +290,9 @@ def test_stale_forecast_is_not_written(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     forecast = ModelProviderFactory.create_provider(trained_basic_model).generate_forecast()
+    provider = ModelProviderFactory.create_provider(trained_basic_model)
+    monkeypatch.setattr(provider, "generate_forecast", lambda _: forecast)
+    monkeypatch.setattr(ModelProviderFactory, "create_provider", lambda _: provider)
     monkeypatch.setattr(TimeUtil, "get_timestamp_ms", lambda: forecast.datapoints[0].x)
     with respx.mock(base_url=MOCK_OPENREMOTE_URL, assert_all_called=False) as respx_mock:
         route = respx_mock.put(

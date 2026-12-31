@@ -1,4 +1,4 @@
-# Copyright 2025, OpenRemote Inc.
+# Copyright 2026, OpenRemote Inc.
 #
 # This program is free software: you can redistribute it and/or modify
 # it under the terms of the GNU Affero General Public License as
@@ -17,6 +17,7 @@
 
 import logging
 from collections.abc import Sequence
+from typing import ClassVar
 from uuid import UUID
 
 import pandas as pd
@@ -25,6 +26,7 @@ from darts.models import XGBModel
 from darts.models.forecasting.forecasting_model import ForecastingModel
 from openremote_client import AssetDatapoint
 
+from service_ml_forecast.common.time_util import TimeUtil
 from service_ml_forecast.ml.backtesting import calculate_backtest_parameters, run_darts_backtest
 from service_ml_forecast.ml.calendar_regressors import CALENDAR_COLUMNS, add_calendar_regressors
 from service_ml_forecast.ml.data_processing import (
@@ -55,6 +57,7 @@ class TreeModelProvider(ModelProvider[ForecastingModel]):
 
     model_class: type[ForecastingModel] = XGBModel
     model_name = "tree model"
+    model_options: ClassVar[dict[str, int]] = {}
 
     def __init__(self, config: TreeModelConfig) -> None:
         self.config = config
@@ -114,21 +117,23 @@ class TreeModelProvider(ModelProvider[ForecastingModel]):
         if self.config.calendar_timezone:
             dataframe = add_calendar_regressors(dataframe, TIMESTAMP_COLUMN_NAME, self.config.calendar_timezone)
 
-        target_series = TimeSeries.from_dataframe(
-            dataframe, time_col=TIMESTAMP_COLUMN_NAME, value_cols=[VALUE_COLUMN_NAME]
-        )
-
         past_cols, future_cols = self._training_covariate_columns(training_dataset)
-        past_covariates = (
-            TimeSeries.from_dataframe(dataframe, time_col=TIMESTAMP_COLUMN_NAME, value_cols=past_cols)
-            if past_cols
-            else None
-        )
-        future_covariates = (
-            TimeSeries.from_dataframe(dataframe, time_col=TIMESTAMP_COLUMN_NAME, value_cols=future_cols)
-            if future_cols
-            else None
-        )
+        complete = dataframe[[VALUE_COLUMN_NAME, *past_cols, *future_cols]].notna().all(axis=1)
+        segments = [part for _, part in dataframe.loc[complete].groupby((~complete).cumsum())]
+        if not segments or len(segments[-1]) < required_rows:
+            raise ValueError(
+                f"Latest continuous history requires at least {required_rows} rows for the configured lags"
+            )
+        segments = [part for part in segments if len(part) >= required_rows]
+
+        def series(columns: list[str]) -> list[TimeSeries]:
+            return [
+                TimeSeries.from_dataframe(part, time_col=TIMESTAMP_COLUMN_NAME, value_cols=columns) for part in segments
+            ]
+
+        targets = series([VALUE_COLUMN_NAME])
+        past = series(past_cols) if past_cols else []
+        future = series(future_cols) if future_cols else []
 
         # Build model kwargs, only including covariate lags if they're configured
         model_kwargs = {
@@ -139,6 +144,7 @@ class TreeModelProvider(ModelProvider[ForecastingModel]):
             "learning_rate": self.config.learning_rate,
             "subsample": self.config.subsample,
             "random_state": self.config.random_state,
+            **self.model_options,
         }
 
         if self.config.lags_future_covariates is not None or self.config.calendar_timezone:
@@ -152,13 +158,16 @@ class TreeModelProvider(ModelProvider[ForecastingModel]):
         model = self.model_class(**model_kwargs)
 
         # Fit model with appropriate covariates
-        fit_kwargs = {"series": target_series}
-        if future_covariates is not None:
-            fit_kwargs["future_covariates"] = future_covariates
-        if past_covariates is not None:
-            fit_kwargs["past_covariates"] = past_covariates
+        fit_kwargs = {"series": targets if len(targets) > 1 else targets[0]}
+        if future:
+            fit_kwargs["future_covariates"] = future if len(future) > 1 else future[0]
+        if past:
+            fit_kwargs["past_covariates"] = past if len(past) > 1 else past[0]
 
         model.fit(**fit_kwargs)
+        model.training_series = targets[-1]
+        model.past_covariate_series = past[-1] if past else None
+        model.future_covariate_series = future[-1] if future else None
 
         return model
 
@@ -221,7 +230,18 @@ class TreeModelProvider(ModelProvider[ForecastingModel]):
         Returns:
             ForecastResult containing predicted datapoints
         """
-        return self._predict(self.load_model(self.config.id), forecast_dataset, self.config.forecast_periods)
+        model = self.load_model(self.config.id)
+        if model.training_series is None:
+            raise ValueError("Stored model has no training cutoff; retrain before forecasting")
+        periods = TimeUtil.forecast_periods_from_cutoff(
+            model.training_series.end_time(),
+            self.config.forecast_frequency,
+            self.config.forecast_periods,
+            forecast_dataset.forecast_start_timestamp if forecast_dataset else None,
+        )
+        result = self._predict(model, forecast_dataset, periods)
+        result.datapoints = result.datapoints[-self.config.forecast_periods :]
+        return result
 
     def _predict(
         self,

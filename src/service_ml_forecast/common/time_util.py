@@ -1,4 +1,4 @@
-# Copyright 2025, OpenRemote Inc.
+# Copyright 2026, OpenRemote Inc.
 #
 # This program is free software: you can redistribute it and/or modify
 # it under the terms of the GNU Affero General Public License as
@@ -27,6 +27,20 @@ logger = logging.getLogger(__name__)
 
 class TimeUtil:
     """Utility class for time operations."""
+
+    @staticmethod
+    def forecast_periods_from_cutoff(
+        cutoff: pd.Timestamp, frequency: str, periods: int, first_timestamp_ms: int | None
+    ) -> int:
+        if first_timestamp_ms is None:
+            return periods
+        step = pd.tseries.frequencies.to_offset(frequency)
+        first = cutoff + step
+        requested = pd.Timestamp(first_timestamp_ms, unit="ms")
+        elapsed, remainder = divmod((requested - first).value, step.nanos)
+        if elapsed < 0 or remainder:
+            raise ValueError("Requested forecast start must follow the training cutoff on its frequency grid")
+        return periods + int(elapsed)
 
     @staticmethod
     def get_timestamp_ms() -> int:

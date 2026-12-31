@@ -1,4 +1,4 @@
-// Copyright 2025, OpenRemote Inc.
+// Copyright 2026, OpenRemote Inc.
 //
 // This program is free software: you can redistribute it and/or modify
 // it under the terms of the GNU Affero General Public License as
@@ -165,6 +165,7 @@ export const XGBoostConfig: ModelTypeConfig = {
             ${assetInputs({
                 title: 'Past regressors',
                 role: 'past',
+                latestPastLag: -Math.max(1, tree.forecast_periods - (tree.output_chunk_length ?? 1) + 1),
                 context,
                 description: 'Optional observed inputs. The selected lags must provide enough history for the full forecast.',
                 features: tree.past_covariates,

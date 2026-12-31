@@ -26,7 +26,7 @@ from __future__ import annotations
 import json
 import math
 from bisect import bisect_right
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field, replace
 from datetime import timedelta
 from pathlib import Path
 from typing import cast
@@ -52,6 +52,7 @@ class WEAModel:
     period_ms: int
     count: int
     horizon: int
+    excluded_windows: list[tuple[int, int]] = field(default_factory=list)
 
     @property
     def training_cutoff(self) -> str:
@@ -84,6 +85,8 @@ class WEAModel:
                 pos = bisect_right(times, sample_ms) - 1
                 if pos < 0:
                     raise ValueError(f"WEA missing historical sample for lead {lead}, past period {index}")
+                if any(first <= sample_ms and last >= times[pos] for first, last in self.excluded_windows):
+                    raise ValueError(f"WEA historical sample overlaps excluded history for lead {lead}")
                 samples.append(values[pos])
             estimate = samples[0]
             for value in samples[1:]:
@@ -126,6 +129,7 @@ class WEAModelProvider:
             period_ms=int(cast(timedelta, parse_duration(self.config.past_period)).total_seconds() * 1000),
             count=self.config.past_count,
             horizon=self.config.forecast_periods,
+            excluded_windows=training_dataset.target.excluded_windows,
         )
         # Do not publish an artifact that cannot supply the complete forecast.
         model.predict()
@@ -141,6 +145,8 @@ class WEAModelProvider:
         if forecast_dataset and forecast_dataset.covariates:
             raise ValueError("WEA does not accept forecast covariates")
         model = self.load_model(self.config.id)
+        if forecast_dataset and forecast_dataset.forecast_start_timestamp is not None:
+            model = replace(model, issue_ms=forecast_dataset.forecast_start_timestamp - model.step_ms)
         return ForecastResult(
             asset_id=self.config.target.asset_id,
             attribute_name=self.config.target.attribute_name,

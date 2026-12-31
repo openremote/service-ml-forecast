@@ -1,4 +1,4 @@
-# Copyright 2025, OpenRemote Inc.
+# Copyright 2026, OpenRemote Inc.
 #
 # This program is free software: you can redistribute it and/or modify
 # it under the terms of the GNU Affero General Public License as
@@ -15,6 +15,8 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
+from typing import ClassVar
+
 from darts.models import LightGBMModel
 
 from service_ml_forecast.ml.xgboost_model_provider import TreeModelProvider
@@ -25,3 +27,4 @@ class LightGBMModelProvider(TreeModelProvider):
 
     model_class = LightGBMModel
     model_name = "LightGBM"
+    model_options: ClassVar[dict[str, int]] = {"subsample_freq": 1}

@@ -1,4 +1,4 @@
-# Copyright 2025, OpenRemote Inc.
+# Copyright 2026, OpenRemote Inc.
 #
 # This program is free software: you can redistribute it and/or modify
 # it under the terms of the GNU Affero General Public License as
@@ -27,6 +27,7 @@ from service_ml_forecast.common.exceptions import (
     ResourceValidationError,
 )
 from service_ml_forecast.common.fs_util import FsUtil
+from service_ml_forecast.common.model_lock import model_operation_lock
 from service_ml_forecast.config import DIRS
 from service_ml_forecast.ml.model_provider_factory import get_all_covariates
 from service_ml_forecast.models.model_config import ModelConfig
@@ -34,6 +35,7 @@ from service_ml_forecast.services.model_storage_service import ModelStorageServi
 from service_ml_forecast.services.openremote_service import OpenRemoteService
 
 logger = logging.getLogger(__name__)
+MODEL_MUTATION_LOCK_TIMEOUT_SECONDS = 5
 
 
 class ModelConfigService:
@@ -135,6 +137,10 @@ class ModelConfigService:
             raise ResourceNotFoundError(f"Cannot get config: {config_id} - does not exist") from e
 
     def update(self, realm: str, config_id: UUID, updated_config: ModelConfig) -> ModelConfig:
+        with model_operation_lock(config_id, "publish", wait_seconds=MODEL_MUTATION_LOCK_TIMEOUT_SECONDS):
+            return self._update(realm, config_id, updated_config)
+
+    def _update(self, realm: str, config_id: UUID, updated_config: ModelConfig) -> ModelConfig:
         """Update a model config.
 
         Args:
@@ -172,6 +178,10 @@ class ModelConfigService:
         return updated_config
 
     def delete(self, realm: str, config_id: UUID) -> None:
+        with model_operation_lock(config_id, "publish", wait_seconds=MODEL_MUTATION_LOCK_TIMEOUT_SECONDS):
+            self._delete(realm, config_id)
+
+    def _delete(self, realm: str, config_id: UUID) -> None:
         """Delete a model config.
 
         Args:

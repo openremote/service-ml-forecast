@@ -15,34 +15,19 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import { parseCovariateLags } from '../pages/model-configs/covariate-validation';
 import { css, html, type PropertyValues } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { OrElement } from '@openremote/or-element';
 import '@openremote/or-vaadin-components/or-vaadin-text-field';
 import type { OrVaadinTextField } from '@openremote/or-vaadin-components/or-vaadin-text-field';
 
-export function parseCovariateLags(text: string, role: 'past' | 'future'): number | number[] {
-    const value: unknown = JSON.parse(text);
-    if (role === 'past' && Number.isInteger(value) && (value as number) > 0) return value as number;
-    if (
-        Array.isArray(value) &&
-        value.length > 0 &&
-        value.every((v) => typeof v === 'number' && Number.isInteger(v) && (role === 'past' ? v < 0 : v >= 0))
-    ) {
-        return value as number[];
-    }
-    throw new Error(
-        role === 'past'
-            ? 'Use a positive count, such as 24, or negative steps, such as [-24].'
-            : 'Use a list of zero or positive steps, such as [0] or [0, 1].'
-    );
-}
-
 @customElement('covariate-lags-input')
 export class CovariateLagsInput extends OrElement {
     @property() name = '';
     @property() label = 'Regressor lags (steps)';
     @property({ attribute: false }) value: number | number[] | null | undefined;
+    @property({ type: Number }) latestPastLag = -1;
     @property() role: 'past' | 'future' = 'future';
     @state() private draft = '';
     @state() private error = '';
@@ -60,7 +45,7 @@ export class CovariateLagsInput extends OrElement {
     `;
 
     protected willUpdate(changed: PropertyValues) {
-        if (changed.has('value') || changed.has('role')) {
+        if (changed.has('value') || changed.has('role') || changed.has('latestPastLag')) {
             this.draft = this.value == null ? '' : JSON.stringify(this.value);
             this.error = '';
         }
@@ -68,7 +53,7 @@ export class CovariateLagsInput extends OrElement {
 
     checkValidity(): boolean {
         try {
-            parseCovariateLags(this.draft, this.role);
+            parseCovariateLags(this.draft, this.role, this.latestPastLag);
             return true;
         } catch {
             return false;
@@ -79,13 +64,10 @@ export class CovariateLagsInput extends OrElement {
         this.draft = (event.currentTarget as OrVaadinTextField).value;
         let value: number | number[] | null = null;
         try {
-            value = parseCovariateLags(this.draft, this.role);
+            value = parseCovariateLags(this.draft, this.role, this.latestPastLag);
             this.error = '';
-        } catch {
-            this.error =
-                this.role === 'past'
-                    ? 'Enter a positive count or negative steps, for example 24 or [-24].'
-                    : 'Enter zero or positive steps in brackets, for example [0].';
+        } catch (error) {
+            this.error = (error as Error).message;
         }
         this.requestUpdate();
         this.dispatchEvent(
@@ -102,7 +84,7 @@ export class CovariateLagsInput extends OrElement {
             label=${this.label}
             .value=${this.draft}
             helper-text=${this.role === 'past'
-                ? 'Count or negative steps, e.g. 24 or [-24].'
+                ? `Use steps at or before ${this.latestPastLag}, for example [${this.latestPastLag}]. Counts include -1.`
                 : '[0] uses the forecast timestamp; positive steps require later values.'}
             .invalid=${!!this.error}
             .errorMessage=${this.error}

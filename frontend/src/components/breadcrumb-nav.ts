@@ -1,4 +1,4 @@
-// Copyright 2025, OpenRemote Inc.
+// Copyright 2026, OpenRemote Inc.
 //
 // This program is free software: you can redistribute it and/or modify
 // it under the terms of the GNU Affero General Public License as
@@ -113,14 +113,21 @@ export class BreadcrumbNav extends LitElement {
     @state()
     protected parts: BreadcrumbPart[] = [];
 
+    protected currentLocation?: RouterLocation;
+
     protected readonly rootPath = getRootPath();
 
     protected readonly MAX_TEXT_LENGTH = 40;
 
     willUpdate(changedProperties: Map<string, any>) {
         if (changedProperties.has('realm') && this.realm) {
+            if (this.currentLocation?.params.realm === this.realm) {
+                this.updateBreadcrumbs(this.currentLocation);
+                return;
+            }
+            const configPath = `${this.rootPath}/${this.realm}/configs`;
             const location: Partial<RouterLocation> = {
-                pathname: `${this.rootPath}/${this.realm}/configs`,
+                pathname: window.location.pathname.startsWith(configPath) ? window.location.pathname : configPath,
                 params: {
                     realm: this.realm
                 }
@@ -134,8 +141,8 @@ export class BreadcrumbNav extends LitElement {
      * Handles location changes in the router
      */
     protected readonly handleLocationChange = (event: CustomEvent<{ location: RouterLocation }>) => {
-        const location = event.detail.location;
-        this.updateBreadcrumbs(location);
+        this.currentLocation = event.detail.location;
+        this.updateBreadcrumbs(this.currentLocation);
     };
 
     connectedCallback(): void {
@@ -154,9 +161,10 @@ export class BreadcrumbNav extends LitElement {
     protected updateBreadcrumbs(location: RouterLocation): void {
         const parts: BreadcrumbPart[] = [];
         const { pathname, params } = location;
+        const realm = typeof params.realm === 'string' ? params.realm : this.realm;
 
         const homePart = {
-            path: `${this.rootPath}/${this.realm}/configs`,
+            path: `${this.rootPath}/${realm}/configs`,
             name: 'Forecasting Service',
             icon: 'puzzle'
         };
@@ -167,7 +175,7 @@ export class BreadcrumbNav extends LitElement {
         }
 
         const configsPart = {
-            path: `${this.rootPath}/${this.realm}/configs`,
+            path: `${this.rootPath}/${realm}/configs`,
             name: 'Configurations'
         };
 
@@ -176,18 +184,20 @@ export class BreadcrumbNav extends LitElement {
             parts.push(configsPart);
 
             // Handle config editor page
-            const isExistingConfig = params.id && !pathname.includes('/new');
+            const configPath = `${this.rootPath}/${realm}/configs/`;
+            const configId = params.id || (pathname.startsWith(configPath) ? pathname.slice(configPath.length).split('/')[0] : '');
+            const isExistingConfig = configId && configId !== 'new';
             if (isExistingConfig) {
                 parts.push({
-                    path: `${this.rootPath}/${this.realm}/configs/${params.id}`,
-                    name: `${params.id}`
+                    path: `${this.rootPath}/${realm}/configs/${configId}`,
+                    name: `${configId}`
                 });
             }
 
-            const isNewConfig = pathname.includes('/new');
+            const isNewConfig = configId === 'new';
             if (isNewConfig) {
                 parts.push({
-                    path: `${this.rootPath}/${this.realm}/configs/new`,
+                    path: `${this.rootPath}/${realm}/configs/new`,
                     name: 'New'
                 });
             }

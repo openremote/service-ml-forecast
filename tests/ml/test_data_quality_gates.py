@@ -21,7 +21,7 @@ from service_ml_forecast.models.feature_data_wrappers import (
 from service_ml_forecast.models.model_config import ModelConfig, ProphetModelConfig
 
 FULL_HOURS = 10
-SUFFIX_HOURS = 4
+UNRESOLVED_GAP_HOURS = 3
 
 
 def points(hours: list[int]) -> list[AssetDatapoint]:
@@ -39,17 +39,18 @@ def test_two_hour_internal_gap_is_bounded_and_filled() -> None:
     assert frame["value"].notna().all()
 
 
-def test_long_gap_uses_only_clean_contiguous_suffix() -> None:
+def test_long_gap_preserves_history_on_both_sides() -> None:
     frame = align_training_data(training([0, 1, 2, 6, 7, 8, 9]), "1h")
-    assert len(frame) == SUFFIX_HOURS
-    assert frame["timestamp"].iloc[0] == pd.Timestamp("2026-10-01 06:00:00")
+    assert len(frame) == FULL_HOURS
+    assert frame["timestamp"].iloc[0] == pd.Timestamp("2026-10-01 00:00:00")
+    assert frame["value"].isna().sum() == UNRESOLVED_GAP_HOURS
 
 
-def test_missing_future_hour_is_rejected() -> None:
+def test_uncovered_future_hours_are_rejected() -> None:
     start = pd.Timestamp("2026-10-01 00:00:00")
     future = pd.DataFrame({"timestamp": pd.date_range(start, periods=4, freq="1h")})
     dataset = ForecastDataSet(
-        covariates=[AssetFeatureDatapoints(feature_name="temperature", datapoints=points([0, 1, 3]))]
+        covariates=[AssetFeatureDatapoints(feature_name="temperature", datapoints=points([0, 1]))]
     )
     with pytest.raises(ValueError, match="full forecast window"):
         align_forecast_data(future, dataset, "1h", uuid4())

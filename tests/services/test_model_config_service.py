@@ -1,17 +1,22 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from uuid import uuid4
 
 import pytest
 from pydantic import ValidationError
 
 from service_ml_forecast.common.exceptions import ResourceNotFoundError, ResourceValidationError
+from service_ml_forecast.common.model_lock import model_operation_lock
 from service_ml_forecast.config import DIRS
 from service_ml_forecast.models.model_config import (
     FutureAssetDatapointFeature,
     ProphetModelConfig,
     TargetAssetDatapointsFeature,
 )
+from service_ml_forecast.services import model_config_service as module
 from service_ml_forecast.services.model_config_service import ModelConfigService
+from tests.services.test_model_artifact_lifecycle import FakeModel
 
 
 def test_save_config(config_service: ModelConfigService, prophet_basic_config: ProphetModelConfig) -> None:
@@ -209,3 +214,69 @@ def test_only_one_enabled_writer_per_target(
     )
     config_service.update(second.realm, second.id, second.model_copy(update={"enabled": True}))
     assert config_service.get(second.realm, second.id).enabled
+
+
+@pytest.mark.parametrize("operation", ["update", "delete"])
+def test_config_mutations_wait_for_publication_before_touching_files(
+    config_service: ModelConfigService, prophet_basic_config: ProphetModelConfig, operation: str
+) -> None:
+    original = prophet_basic_config
+    config_service.create(original.realm, original)
+    storage = config_service.model_storage_service
+    storage.save(FakeModel(), original.id, original)
+    changed = original.model_copy(update={"changepoint_prior_scale": 0.2})
+    entered = Event()
+
+    def mutate() -> None:
+        entered.set()
+        if operation == "update":
+            config_service.update(original.realm, original.id, changed)
+        else:
+            config_service.delete(original.realm, original.id)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with model_operation_lock(original.id, "publish"):
+            future = executor.submit(mutate)
+            assert entered.wait(1)
+            with pytest.raises(TimeoutError):
+                future.result(timeout=0.1)
+            assert config_service.get(original.realm, original.id) == original
+            assert storage.load(FakeModel, original.id, original).payload == b"trained model"
+        future.result(timeout=2)
+    if operation == "update":
+        assert config_service.get(original.realm, original.id) == changed
+        assert storage._pending_path(original.id).exists()
+    else:
+        with pytest.raises(ResourceNotFoundError):
+            config_service.get(original.realm, original.id)
+        assert not list(DIRS.ML_MODELS_DATA_DIR.glob(f"model-{original.id}*"))
+
+
+@pytest.mark.parametrize("operation", ["update", "delete"])
+def test_lock_timeout_preserves_configuration_and_artifact(
+    config_service: ModelConfigService,
+    prophet_basic_config: ProphetModelConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+) -> None:
+    original = prophet_basic_config
+    config_service.create(original.realm, original)
+    storage = config_service.model_storage_service
+    storage.save(FakeModel(), original.id, original)
+    monkeypatch.setattr(module, "MODEL_MUTATION_LOCK_TIMEOUT_SECONDS", 0.02)
+
+    def mutate() -> None:
+        if operation == "update":
+            config_service.update(
+                original.realm, original.id, original.model_copy(update={"changepoint_prior_scale": 0.2})
+            )
+        else:
+            config_service.delete(original.realm, original.id)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with model_operation_lock(original.id, "publish"):
+            with pytest.raises(ResourceValidationError, match="already in progress"):
+                executor.submit(mutate).result(timeout=2)
+        assert config_service.get(original.realm, original.id) == original
+        assert storage.load(FakeModel, original.id, original).payload == b"trained model"
+        assert not storage._pending_path(original.id).exists()

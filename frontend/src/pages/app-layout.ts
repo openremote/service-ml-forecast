@@ -1,4 +1,4 @@
-// Copyright 2025, OpenRemote Inc.
+// Copyright 2026, OpenRemote Inc.
 //
 // This program is free software: you can redistribute it and/or modify
 // it under the terms of the GNU Affero General Public License as
@@ -58,6 +58,8 @@ export class AppLayout extends LitElement {
 
         // Initialize the OpenRemote manager rest api using the authenticated realm
         manager.rest.initialise(`${ML_OR_URL}/api/${authRealm}`);
+
+        manager.displayRealm = this.realm;
 
         // Set the service UI theme based on the given realm
         setRealmTheme(this.realm);

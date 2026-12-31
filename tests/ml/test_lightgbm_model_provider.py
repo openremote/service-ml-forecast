@@ -74,12 +74,12 @@ def test_train_and_forecast_with_regressor(
     provider.save_model(model)
 
     assert model.training_series is not None
-    first_hour = model.training_series.end_time() - pd.Timedelta(hours=2)
+    last_observed = model.training_series.end_time()
     complete_windspeed_forecast = [
         AssetDatapoint(x=int(timestamp.timestamp() * 1000), y=2.0)
         for timestamp in pd.date_range(
-            start=first_hour,
-            periods=config.forecast_periods + 3,
+            end=last_observed,
+            periods=9,
             freq=config.forecast_frequency,
             tz="UTC",
         )
@@ -127,3 +127,32 @@ def test_chunk_24_configuration_is_supported(
     assert model is not None
     provider.save_model(model)
     assert len(provider.generate_forecast().datapoints) == FORECAST_PERIODS
+
+
+def test_lightgbm_subsampling_and_seed_affect_forecasts(lightgbm_basic_config: LightGBMModelConfig) -> None:
+    import numpy as np
+    from numpy.typing import NDArray
+
+    from service_ml_forecast.ml.lightgbm_model_provider import LightGBMModelProvider
+
+    rng = np.random.default_rng(42)
+    values = np.sin(np.arange(720) / 12) * 10 + rng.normal(0, 3, 720) + 50
+    dataset = TrainingDataSet(
+        target=AssetFeatureDatapoints(
+            feature_name="power",
+            datapoints=[AssetDatapoint(x=1_790_812_800_000 + i * 3_600_000, y=value) for i, value in enumerate(values)],
+        )
+    )
+
+    def predict(subsample: float, seed: int) -> NDArray[np.float64]:
+        cfg = lightgbm_basic_config.model_copy(
+            update={"lags": 24, "n_estimators": 40, "max_depth": 3, "subsample": subsample, "random_state": seed}
+        )
+        model = LightGBMModelProvider(cfg).train_model(dataset)
+        assert model is not None
+        return np.asarray(model.predict(24).values(), dtype=np.float64)
+
+    reference = predict(0.8, 42)
+    assert np.array_equal(reference, predict(0.8, 42))
+    assert not np.allclose(reference, predict(0.2, 42))
+    assert not np.allclose(reference, predict(0.8, 43))

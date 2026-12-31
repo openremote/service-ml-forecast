@@ -36,6 +36,7 @@ export function assetInputs(options: {
     context: InputContext;
     onChange: (features: RegressorFeature[] | null) => void;
     role: 'past' | 'future';
+    latestPastLag?: number;
     lags?: number | number[] | null;
     onLags?: (value: number | number[]) => void;
 }) {
@@ -127,6 +128,7 @@ export function assetInputs(options: {
                     ? html` <covariate-lags-input
                           .value=${options.lags}
                           .role=${options.role}
+                          .latestPastLag=${options.latestPastLag ?? -1}
                           @value-changed=${(e: CustomEvent) => {
                               if (e.detail.valid) options.onLags?.(e.detail.value);
                               context.requestUpdate();

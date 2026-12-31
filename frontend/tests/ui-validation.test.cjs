@@ -4,13 +4,13 @@ const path = require('node:path');
 const { test } = require('node:test');
 const ts = require('typescript');
 
-function sourceExports(relative) {
+function sourceExports(relative, dependencies = {}, document = undefined, window = undefined) {
     const source = fs.readFileSync(path.join(__dirname, '..', 'src', relative), 'utf8');
     const { outputText } = ts.transpileModule(source, {
         compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
     });
     const exported = {};
-    new Function('exports', outputText)(exported);
+    new Function('exports', 'require', 'document', 'window', outputText)(exported, (name) => dependencies[name] ?? {}, document, window);
     return exported;
 }
 
@@ -102,3 +102,99 @@ for (const [name, body] of [
         assert.equal((await responseError(new Response(body, { status: 502 }), 'Could not save')).message, 'Could not save (502)');
     });
 }
+
+const { parseCovariateLags } = sourceExports('pages/model-configs/covariate-validation.ts');
+for (const [text, latest] of [
+    ['24', -24],
+    ['[-23]', -24],
+    ['[-24, -1]', -24],
+    ['', -1]
+]) {
+    test(`Past regressor rejects ${JSON.stringify(text)} with latest step ${latest}`, () =>
+        assert.throws(() => parseCovariateLags(text, 'past', latest)));
+}
+for (const [text, latest, expected] of [
+    ['24', -1, 24],
+    ['[-24]', -24, [-24]],
+    ['[-25,-24]', -24, [-25, -24]]
+]) {
+    test(`Past regressor accepts ${text} with latest step ${latest}`, () =>
+        assert.deepEqual(parseCovariateLags(text, 'past', latest), expected));
+}
+
+for (const [name, realms, expected] of [
+    ['default realm fallback', { default: { styles: ':root { --or-app-color4: #713abc; }' } }, '#713abc'],
+    [
+        'explicit realm override',
+        { default: { styles: '--or-app-color4: #713abc;' }, gems: { styles: '--or-app-color4: #123456;' } },
+        '#123456'
+    ]
+]) {
+    test(`Theme applies ${name}`, async () => {
+        const properties = new Map();
+        const core = {
+            DefaultColor1: '#ffffff',
+            DefaultColor2: '#eeeeee',
+            DefaultColor3: '#333333',
+            DefaultColor4: '#222222',
+            DefaultColor5: '#111111',
+            DefaultColor6: '#000000',
+            manager: { rest: { api: { ConfigurationResource: { getManagerConfig: async () => ({ data: { realms } }) } } } }
+        };
+        const { setRealmTheme } = sourceExports(
+            'common/theme.ts',
+            { '@openremote/core': core },
+            { body: { style: { setProperty: (key, value) => properties.set(key, value) } } }
+        );
+        await setRealmTheme('gems');
+        assert.equal(properties.get('--or-app-color4'), expected);
+    });
+}
+
+test('Initial realm update preserves the current configuration breadcrumb', () => {
+    const decorator = () => () => undefined;
+    const { BreadcrumbNav } = sourceExports('components/breadcrumb-nav.ts', {
+        lit: { LitElement: class {}, css: () => undefined },
+        'lit/decorators.js': { customElement: decorator, property: decorator, state: decorator },
+        '../common/util': { getRootPath: () => '/services/ml-forecast/ui' },
+        '../common/constants': { IS_EMBEDDED: false }
+    });
+    const subject = new BreadcrumbNav();
+    subject.handleLocationChange({
+        detail: {
+            location: {
+                pathname: '/services/ml-forecast/ui/gems/configs/configuration-id',
+                params: { realm: 'gems', id: 'configuration-id' }
+            }
+        }
+    });
+    subject.realm = 'gems';
+    subject.willUpdate(new Map([['realm', '']]));
+    assert.deepEqual(
+        subject.parts.map((part) => part.name),
+        ['Forecasting Service', 'Configurations', 'configuration-id']
+    );
+    assert.equal(subject.parts.at(-1).path, '/services/ml-forecast/ui/gems/configs/configuration-id');
+});
+
+test('Direct configuration loading preserves its breadcrumb before the router event', () => {
+    const decorator = () => () => undefined;
+    const { BreadcrumbNav } = sourceExports(
+        'components/breadcrumb-nav.ts',
+        {
+            lit: { LitElement: class {}, css: () => undefined },
+            'lit/decorators.js': { customElement: decorator, property: decorator, state: decorator },
+            '../common/util': { getRootPath: () => '/services/ml-forecast/ui' },
+            '../common/constants': { IS_EMBEDDED: false }
+        },
+        undefined,
+        { location: { pathname: '/services/ml-forecast/ui/gems/configs/configuration-id' } }
+    );
+    const subject = new BreadcrumbNav();
+    subject.realm = 'gems';
+    subject.willUpdate(new Map([['realm', '']]));
+    assert.deepEqual(
+        subject.parts.map((part) => part.name),
+        ['Forecasting Service', 'Configurations', 'configuration-id']
+    );
+});

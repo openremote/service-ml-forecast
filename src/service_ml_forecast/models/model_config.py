@@ -1,4 +1,4 @@
-# Copyright 2025, OpenRemote Inc.
+# Copyright 2026, OpenRemote Inc.
 #
 # This program is free software: you can redistribute it and/or modify
 # it under the terms of the GNU Affero General Public License as
@@ -291,6 +291,16 @@ class TreeModelConfig(BaseModelConfig):
         if all(value is None for value in (self.lags, self.lags_past_covariates, self.lags_future_covariates)):
             if self.calendar_timezone is None:
                 raise ValueError("Tree models require target lags, covariate lags or calendar features")
+        if self.past_covariates:
+            if self.lags_past_covariates is None:
+                raise ValueError("past_covariates require lags_past_covariates")
+            latest_lag = -max(1, self.forecast_periods - self.output_chunk_length + 1)
+            closest_lag = -1 if isinstance(self.lags_past_covariates, int) else max(self.lags_past_covariates)
+            if closest_lag > latest_lag:
+                raise ValueError(
+                    f"lags_past_covariates must use steps at or before {latest_lag} for this forecast horizon "
+                    "and output chunk length; closer steps require future observations"
+                )
         return self
 
 

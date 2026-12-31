@@ -15,24 +15,33 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""Fail-fast advisory locks for callers sharing a local model directory."""
+"""Cross-process advisory locks for callers sharing a local model directory."""
 
+import os
 import sys
+import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 
 from service_ml_forecast.common.exceptions import ResourceValidationError
 from service_ml_forecast.config import DIRS
 
+_HELD_PUBLICATION_LOCKS: ContextVar[frozenset[tuple[int, int, str]]] = ContextVar(
+    "held_publication_locks", default=frozenset()
+)
+
 
 @contextmanager
-def model_operation_lock(model_id: object, operation: str) -> Iterator[None]:
-    """Release OS locks after exceptions or process death; keep stable lock files.
-
-    The model directory must be a local filesystem with working advisory locks.
-    Separate operation locks let model fitting run beside pinned prediction.
-    """
+def model_operation_lock(model_id: object, operation: str, *, wait_seconds: float = 0) -> Iterator[None]:
+    """Release OS locks after exceptions or process death; keep stable lock files."""
     path = DIRS.ML_MODELS_DATA_DIR / f".model-{model_id}.{operation}.lock"
+    identity = (os.getpid(), threading.get_ident(), str(path.resolve()))
+    held = _HELD_PUBLICATION_LOCKS.get()
+    if operation == "publish" and identity in held:
+        yield
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a+b") as stream:
         if sys.platform == "win32":
@@ -41,24 +50,36 @@ def model_operation_lock(model_id: object, operation: str) -> Iterator[None]:
             if path.stat().st_size == 0:
                 stream.write(b"\0")
                 stream.flush()
-            stream.seek(0)
-            try:
+
+            def acquire() -> None:
+                stream.seek(0)
                 msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-            except OSError as exc:
-                raise ResourceValidationError(f"Model {model_id} {operation} is already in progress") from exc
-            try:
-                yield
-            finally:
+
+            def release() -> None:
                 stream.seek(0)
                 msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
         else:
             import fcntl
 
-            try:
+            def acquire() -> None:
                 fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError as exc:
-                raise ResourceValidationError(f"Model {model_id} {operation} is already in progress") from exc
-            try:
-                yield
-            finally:
+
+            def release() -> None:
                 fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+
+        deadline = time.monotonic() + wait_seconds
+        while True:
+            try:
+                acquire()
+                break
+            except OSError as exc:
+                if time.monotonic() >= deadline:
+                    raise ResourceValidationError(f"Model {model_id} {operation} is already in progress") from exc
+                time.sleep(min(0.02, max(0, deadline - time.monotonic())))
+        token = _HELD_PUBLICATION_LOCKS.set(held | {identity}) if operation == "publish" else None
+        try:
+            yield
+        finally:
+            if token is not None:
+                _HELD_PUBLICATION_LOCKS.reset(token)
+            release()
